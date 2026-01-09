@@ -1,0 +1,38 @@
+model:
+  input_size: [155, 220]  # Height x Width for signature images (SigNet paper standard)
+  embedding_dim: 128
+  dropout: 0.3
+  model_path: "models/weights/signet_trained.pth"
+
+preprocessing:
+  target_size: [155, 220]  # Must match model input_size (SigNet paper standard)
+  grayscale: true
+  normalize: true
+  denoise: true
+  binarize: true
+  remove_background: true
+  contrast_enhance: true
+
+verification:
+  acceptance_threshold: 0.85
+  rejection_threshold: 0.60
+  similarity_threshold: 0.85
+  manual_review_threshold: 0.70  # Between 0.70-0.85 requires manual review
+  max_reference_signatures: 5
+  time_decay_factor: 0.95  # Weight decay for older signatures
+  min_confidence_score: 0.50
+
+api:
+  max_image_size_mb: 5
+  allowed_formats: ["jpg", "jpeg", "png"]
+  log_all_attempts: true
+
+security:
+  enable_audit_trail: true
+  max_verification_attempts: 3
+  rate_limit_per_minute: 60
+
+logging:
+  level: "INFO"
+  audit_trail: true
+  log_path: "logs/signature_verification.log"
