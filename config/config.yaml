@@ -1,0 +1,144 @@
+# InkSure Configuration File
+# Signature Verification System
+#
+# ARCHITECTURE NOTE (v2.0):
+#   - Siamese models (fixed, fcn, convnext): Compare TWO signatures
+#   - DaGAM classifier (dagam_classifier): Classify ONE signature as genuine/forged
+#   See docs/ARCHITECTURE_RESTRUCTURE.md for details
+
+model:
+  # Model type options (for Siamese networks only):
+  #   - "fixed": Original SigNet (requires fixed input size 155x220)
+  #   - "fcn": Fully Convolutional (any input size, no resizing)
+  #   - "convnext": ConvNeXt-based encoder (modern architecture)
+  # For DaGAM classification, use "dagam_classifier" in API requests
+  type: "fcn"  # Default Siamese model type (fcn works with any image size)
+  input_size: [155, 220]  # Height x Width (only used for "fixed" type)
+  # embedding_dim must match the trained weights
+  # signet_paper_trained.pth uses 128, signet_fcn_256.pth uses 256
+  embedding_dim: 256
+  dropout: 0.3
+
+  # Siamese model weights
+  weights_path: "weights/signet_trained.pth"  # Fixed SigNet weights (128-dim)
+  fcn_weights_path: "weights/signet_fcn_256.pth"  # FCN weights (256-dim)
+  convnext_weights_path: "weights/signet_convnext.pth"  # ConvNeXt weights
+
+  # DaGAM-Trans Classifier (Paper's intended architecture - RECOMMENDED)
+  dagam_classifier_path: "weights/dagam_classifier.pth"
+
+  # Model sizes
+  convnext_size: "signature"  # "signature", "tiny", "small", "base"
+  dagam_size: "large"  # "small", "base", "large"
+
+# Forensic Feature Extraction (human forensic examiner heuristics)
+# These features augment deep learning models for enhanced forgery detection
+forensic:
+  enabled: true  # Enable forensic feature extraction
+  # Weight for forensic score in combined verification (0.0 = disabled, 0.3 = recommended)
+  weight: 0.3
+  # Curvature threshold for hesitation detection
+  curvature_threshold: 0.5
+  # Minimum stroke length to analyze (pixels)
+  min_stroke_length: 20
+  # Enable detailed forgery indicator analysis
+  detect_indicators: true
+
+preprocessing:
+  # For "fixed" model: images are resized to target_size
+  # For "fcn" model: set resize to false to keep original size
+  resize: true
+  target_size: [155, 220]  # Only used if resize=true
+  grayscale: true
+  normalize: true
+  denoise: true
+  # IMPORTANT: Binarization destroys discriminative features!
+  # With binarize=true: genuine-forged similarity = 0.999 (BROKEN)
+  # With binarize=false: genuine-forged similarity = 0.29 (CORRECT)
+  binarize: false  # DISABLED - was causing 0.999 similarity for all pairs!
+  contrast_enhance: false  # DISABLED - CLAHE + binarize destroys stroke intensity
+  remove_borders: true
+  # WARNING: Background normalization causes ALL signatures to have ~1.0 similarity
+  # This is because the current model was NOT trained with this preprocessing.
+  # Only enable this if you retrain the model with normalize_background: true
+  # Analysis showed: 100% genuine have creamy backgrounds, 60% forged have pure white
+  normalize_background: true
+
+verification:
+  acceptance_threshold: 0.85  # Auto-accept if similarity >= this
+  rejection_threshold: 0.60   # Auto-reject if similarity < this
+  manual_review_threshold: 0.60  # Manual review if between 0.70-0.85
+  max_reference_signatures: 5
+  time_decay_factor: 0.95  # Weight decay per month for older signatures
+  min_confidence_score: 0.50
+
+training:
+  epochs: 100
+  batch_size: 1024  # Increased from 256 to fully utilize 21GB GPU (4x larger)
+  learning_rate: 0.0001  # SigNet paper: 1e-4
+  weight_decay: 0.0005   # SigNet paper: L2 regularization
+  rho: 0.9               # RMSprop parameter
+  epsilon: 0.00000001    # RMSprop parameter
+  contrastive_margin: 1.0
+  early_stop_patience: 60
+  use_amp: true  # Mixed precision for better GPU utilization
+  num_workers: 12  # Increased from 4 for faster data loading (use 12-16 for multi-core CPU)
+  random_seed: 1337
+  train_data_path: "data/signatures/train"
+  val_data_path: "data/signatures/val"
+  save_path: "weights/signet_trained.pth"
+  log_interval: 10  # Log batch progress every N batches (set to 1 for every batch, higher for less frequent logging)
+
+# DaGAM Classifier Training (Paper's intended architecture)
+# Binary classifier: Is the test signature genuine or forged?
+# Use this for high-value transactions where accuracy is critical
+dagam_classifier:
+  # Model size: "small", "base", "large"
+  model_size: "base"
+  epochs: 100
+  batch_size: 64
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  dropout: 0.3
+  early_stop_patience: 20
+  use_amp: true
+  num_workers: 4
+  save_path: "weights/dagam_classifier.pth"
+  # Training data paths (same as Siamese training)
+  train_data_path: "data/signatures/train"
+  val_data_path: "data/signatures/val"
+
+api:
+  host: "0.0.0.0"
+  port: 8000
+  max_image_size_mb: 5
+  allowed_formats: ["jpg", "jpeg", "png"]
+  rate_limit_per_minute: 60
+
+security:
+  enable_audit_trail: true
+  max_verification_attempts: 3
+
+logging:
+  level: "INFO"
+  log_path: "logs/inksure.log"
+  rotation: "100 MB"
+  retention: "30 days"
+
+# Debug Visualization Configuration
+# Enable this to capture and visualize the entire verification pipeline
+debug:
+  # Master switch for debug visualization
+  enabled: true
+  # Directory to save debug outputs (preprocessing images, CNN activations, reports)
+  output_dir: "logs/debug_visualization"
+  # Save CNN layer activation visualizations
+  save_activations: true
+  # Save preprocessing step images
+  save_images: true
+  # Maximum CNN channels to visualize per layer (1-64)
+  max_channels_to_show: 16
+  # Log debug information to console
+  log_to_console: true
+  # Generate summary visualization combining all debug info
+  generate_summary: true
