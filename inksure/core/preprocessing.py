@@ -30,11 +30,13 @@ class SignaturePreprocessor:
     Model-specific preprocessing:
     - For Siamese/CNN models: grayscale with stroke intensity preserved
     - For Graph Attention models: binary with skeletonization for graph construction
+    - For DaGAM-Trans: INVERTED images (strokes white on black) with CLAHE enhancement
 
     IMPORTANT: Binarization destroys discriminative features for Siamese models!
     - With binarize=True: genuine-forged similarity = 0.999 (BROKEN for Siamese)
     - With binarize=False: genuine-forged similarity = 0.29 (CORRECT for Siamese)
     - For Graph models: binarize=True is REQUIRED for graph construction
+    - For DaGAM: Use model_type='dagam' for optimal preprocessing
     """
 
     def __init__(
@@ -83,7 +85,23 @@ class SignaturePreprocessor:
         self.normalize_background = normalize_background
 
         # Apply model-specific overrides if model_type is specified
-        if model_type == 'graph':
+        if model_type == 'dagam':
+            # DaGAM-Trans: CRITICAL preprocessing for proper learning
+            # - Invert: strokes become white on black (signal on zero background)
+            # - CLAHE: enhance contrast for better feature discrimination
+            # - Normalize to [-1, 1] for proper gradient flow
+            self.resize = True
+            self.target_size = (224, 224)  # Standard transformer input size
+            self.binarize = False  # Don't binarize - preserves stroke intensity
+            self.deskew = False
+            self.skeletonize = False
+            self.contrast_enhance = True  # Use CLAHE
+            self.normalize_stroke_width = False
+            self.invert_image = True  # NEW: Invert so strokes are white
+            self.use_dagam_normalization = True  # NEW: Normalize to [-1, 1]
+            self.denoise = False  # Keep preprocessing simple like train_dagam_paper.py
+            self.normalize_background = False
+        elif model_type == 'graph':
             self.resize = True  # CRITICAL: Must resize for batching (variable sizes break training!)
             self.target_size = (224, 224)  # Standard transformer input size
             # Graph models need binary, skeletonized input
@@ -92,6 +110,8 @@ class SignaturePreprocessor:
             self.skeletonize = True
             self.contrast_enhance = False  # Helps separation
             self.normalize_stroke_width = False
+            self.invert_image = False
+            self.use_dagam_normalization = False
         elif model_type == 'siamese':
             # Siamese models need grayscale with stroke intensity
             self.resize = resize
@@ -100,6 +120,8 @@ class SignaturePreprocessor:
             self.skeletonize = skeletonize
             self.contrast_enhance = contrast_enhance
             self.normalize_stroke_width = normalize_stroke_width
+            self.invert_image = False
+            self.use_dagam_normalization = False
         else:
             # Custom settings
             self.binarize = binarize
@@ -107,6 +129,8 @@ class SignaturePreprocessor:
             self.skeletonize = skeletonize
             self.contrast_enhance = contrast_enhance
             self.normalize_stroke_width = normalize_stroke_width
+            self.invert_image = getattr(self, 'invert_image', False)
+            self.use_dagam_normalization = getattr(self, 'use_dagam_normalization', False)
 
 
     def decode_image(self, image_data: Union[str, bytes]) -> np.ndarray:
@@ -429,13 +453,16 @@ class SignaturePreprocessor:
     def resize_image(self, image: np.ndarray) -> np.ndarray:
         """
         Resize image to target size while maintaining aspect ratio.
-        Centers the signature on a white canvas with explicit padding tracking.
+        Centers the signature on a canvas with explicit padding tracking.
+
+        For DaGAM (inverted): Uses BLACK canvas (strokes are white)
+        For others: Uses WHITE canvas (strokes are dark)
         """
         h, w = image.shape[:2]
         target_h, target_w = self.target_size
 
-        # Calculate scaling factor to fit within target
-        scale = min(target_w / w, target_h / h)
+        # Calculate scaling factor to fit within target (with margin)
+        scale = min(target_w / w, target_h / h) * 0.85
 
         # Ensure minimum dimensions of 1 pixel
         new_w = max(1, int(w * scale))
@@ -447,8 +474,13 @@ class SignaturePreprocessor:
         else:
             resized = cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_LANCZOS4)
 
-        # Create white canvas with target size
-        canvas = np.ones((target_h, target_w), dtype=np.uint8) * 255
+        # Create canvas - BLACK for DaGAM (inverted), WHITE for others
+        if getattr(self, 'invert_image', False):
+            # DaGAM: Black canvas (0) for inverted images
+            canvas = np.zeros((target_h, target_w), dtype=np.uint8)
+        else:
+            # Standard: White canvas (255) for normal images
+            canvas = np.ones((target_h, target_w), dtype=np.uint8) * 255
 
         # Center the signature on canvas with explicit offset tracking
         y_offset = (target_h - new_h) // 2
@@ -460,6 +492,19 @@ class SignaturePreprocessor:
     def normalize_image(self, image: np.ndarray) -> np.ndarray:
         """Normalize pixel values to [0, 1] range"""
         return image.astype(np.float32) / 255.0
+
+    def normalize_image_dagam(self, image: np.ndarray) -> np.ndarray:
+        """
+        Normalize pixel values to [-1, 1] range for DaGAM-Trans.
+
+        This centers the data around 0 which helps gradient flow in transformers.
+        Equivalent to: (x / 255.0 - 0.5) / 0.5 = (x - 127.5) / 127.5
+        """
+        if image.max() > 1:
+            # Image is in [0, 255] range
+            image = image.astype(np.float32) / 255.0
+        # Now convert from [0, 1] to [-1, 1]
+        return (image - 0.5) / 0.5
 
     def preprocess(
         self,
@@ -527,7 +572,17 @@ class SignaturePreprocessor:
                     {"info": "Background normalized to pure white to remove bias"}
                 )
 
-        # Enhance contrast
+        # DaGAM-specific: Invert image so strokes are white (high values) on black
+        # Must happen BEFORE contrast enhance (CLAHE) for correct results
+        if getattr(self, 'invert_image', False):
+            image = 255 - image
+            if debug_visualizer and debug_info:
+                debug_visualizer.log_preprocessing_step(
+                    debug_info, "02c_inverted", image, signature_type,
+                    {"info": "Inverted for DaGAM (strokes white on black)"}
+                )
+
+        # Enhance contrast (after inversion for DaGAM)
         if self.contrast_enhance:
             image = self.enhance_contrast(image)
             if debug_visualizer and debug_info:
@@ -585,14 +640,24 @@ class SignaturePreprocessor:
                     {"info": "Resize disabled (FCN mode)"}
                 )
 
+
         # Normalize
         if self.normalize:
-            image = self.normalize_image(image)
-            if debug_visualizer and debug_info:
-                debug_visualizer.log_preprocessing_step(
-                    debug_info, "07_normalized", image, signature_type,
-                    {"range": "[0, 1]"}
-                )
+            if getattr(self, 'use_dagam_normalization', False):
+                # DaGAM normalization: [-1, 1] range for proper gradient flow
+                image = self.normalize_image_dagam(image)
+                if debug_visualizer and debug_info:
+                    debug_visualizer.log_preprocessing_step(
+                        debug_info, "07_normalized_dagam", image, signature_type,
+                        {"range": "[-1, 1]"}
+                    )
+            else:
+                image = self.normalize_image(image)
+                if debug_visualizer and debug_info:
+                    debug_visualizer.log_preprocessing_step(
+                        debug_info, "07_normalized", image, signature_type,
+                        {"range": "[0, 1]"}
+                    )
 
         return image
 

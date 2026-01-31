@@ -384,7 +384,7 @@ def load_dagam_paper(
 
     Args:
         weights_path: Path to saved weights
-        model_size: "small", "base", or "large"
+        model_size: "small", "base", or "large" (overridden by checkpoint if available)
         device: Device to load to
 
     Returns:
@@ -393,7 +393,18 @@ def load_dagam_paper(
     if device is None:
         device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
-    model = DaGAMTransPaper(model_size=model_size)
+    # First, try to get model_size from checkpoint if it exists
+    actual_model_size = model_size
+    if weights_path and Path(weights_path).exists():
+        try:
+            checkpoint = torch.load(weights_path, map_location='cpu', weights_only=False)
+            if isinstance(checkpoint, dict) and 'model_size' in checkpoint:
+                actual_model_size = checkpoint['model_size']
+                logger.info(f"Using model_size from checkpoint: {actual_model_size}")
+        except Exception as e:
+            logger.warning(f"Could not read model_size from checkpoint: {e}")
+
+    model = DaGAMTransPaper(model_size=actual_model_size)
 
     if weights_path and Path(weights_path).exists():
         logger.info(f"Loading DaGAM-Trans (paper) from: {weights_path}")

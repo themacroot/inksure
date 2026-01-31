@@ -49,6 +49,8 @@ from ..models.siamese import (
 from ..models.classifier import (
     DaGAMClassifier,
     load_dagam_classifier,
+    DaGAMTransPaper,
+    load_dagam_paper,
     SimpleSignatureClassifier,
     load_simple_classifier,
 )
@@ -69,7 +71,8 @@ router = APIRouter(prefix="/api/v1", tags=["signature-verification"])
 # Service instances (initialized via initialize_services)
 # Support multiple Siamese models loaded simultaneously
 _models: Dict[str, Union[SiameseNetwork, SiameseNetworkFCN, SiameseNetworkConvNeXt]] = {}
-_classifier: Optional[DaGAMClassifier] = None  # DaGAM binary classifier (paper's approach)
+# Support multiple classifiers: 'dagam' -> DaGAMTransPaper, 'simple' -> SimpleSignatureClassifier
+_classifiers: Dict[str, Union[DaGAMTransPaper, DaGAMClassifier, SimpleSignatureClassifier]] = {}
 _preprocessors: Dict[str, SignaturePreprocessor] = {}
 _verification_engine: Optional[VerificationEngine] = None
 _audit_logger: Optional[AuditLogger] = None
@@ -95,7 +98,7 @@ def initialize_services(settings: Settings):
     Args:
         settings: Application settings
     """
-    global _models, _classifier, _preprocessors, _verification_engine, _audit_logger, _debug_visualizer, _settings, _device, _default_model_type
+    global _models, _classifiers, _preprocessors, _verification_engine, _audit_logger, _debug_visualizer, _settings, _device, _default_model_type
 
     _settings = settings
     _device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -165,31 +168,46 @@ def initialize_services(settings: Settings):
     # DaGAM-Trans is a CLASSIFIER, not a Siamese network!
     # Use dagam_classifier for the paper's intended approach.
 
-    # Load Simple Classifier (RECOMMENDED - 95%+ accuracy)
+    # Load DaGAM Classifier (DaGAMTransPaper - RECOMMENDED)
     try:
-        simple_weights = 'weights/simple_classifier.pth'
-        if Path(simple_weights).exists():
-            _classifier = load_simple_classifier(
-                weights_path=simple_weights,
+        # First try dagam_classifier.pth (trained with train_dagam_classifier.py)
+        classifier_weights = getattr(settings.model, 'dagam_classifier_path', 'weights/dagam_classifier.pth')
+        dagam_size = getattr(settings.model, 'dagam_size', 'base')
+
+        if Path(classifier_weights).exists():
+            _classifiers["dagam"] = load_dagam_paper(
+                weights_path=classifier_weights,
+                model_size=dagam_size,
                 device=_device
             )
-            logger.info(f"✓ Simple Classifier loaded (ResNet-18, 95%+ accuracy)")
+            logger.info(f"✓ DaGAM Classifier (DaGAMTransPaper) loaded from: {classifier_weights}")
         else:
-            # Fall back to DaGAM classifier
-            classifier_weights = getattr(settings.model, 'dagam_classifier_path', 'weights/dagam_classifier.pth')
-            dagam_size = getattr(settings.model, 'dagam_size', 'base')
-            if Path(classifier_weights).exists():
-                _classifier = load_dagam_classifier(
-                    weights_path=classifier_weights,
+            # Fall back to dagam_paper.pth if available
+            paper_weights = 'weights/dagam_paper.pth'
+            if Path(paper_weights).exists():
+                _classifiers["dagam"] = load_dagam_paper(
+                    weights_path=paper_weights,
                     model_size=dagam_size,
                     device=_device
                 )
-                logger.info(f"✓ DaGAM Classifier loaded from: {classifier_weights}")
+                logger.info(f"✓ DaGAM Classifier (DaGAMTransPaper) loaded from: {paper_weights}")
             else:
-                logger.warning(f"No classifier weights found")
-                logger.info("  Train with: python train_simple_classifier.py")
+                logger.warning(f"DaGAM classifier weights not found at {classifier_weights} or {paper_weights}")
+                logger.info("  Train with: python train_dagam_classifier.py")
     except Exception as e:
-        logger.warning(f"Could not load classifier: {e}")
+        logger.warning(f"Could not load DaGAM classifier: {e}")
+
+    # Load Simple Classifier (ResNet-18 based - alternative option)
+    try:
+        simple_weights = 'weights/simple_classifier.pth'
+        if Path(simple_weights).exists():
+            _classifiers["simple"] = load_simple_classifier(
+                weights_path=simple_weights,
+                device=_device
+            )
+            logger.info(f"✓ Simple Classifier (ResNet-18) loaded from: {simple_weights}")
+    except Exception as e:
+        logger.warning(f"Could not load Simple classifier: {e}")
 
     # Create preprocessors for each model type
     # FIXED model preprocessor - WITH resizing
@@ -219,20 +237,34 @@ def initialize_services(settings: Settings):
         )
     logger.info(f"✓ FCN/ConvNeXt preprocessors: resize=False (preserves original size)")
 
-    # DaGAM Classifier preprocessor - MUST match training settings!
-    # FIXED: Training now uses NO binarization to preserve discriminative features
+    # DaGAM Classifier preprocessor - MUST match training preprocessing exactly!
+    # Uses: inversion (strokes white on black), CLAHE, [-1,1] normalization
     _preprocessors["dagam_classifier"] = SignaturePreprocessor(
-        model_type='siamese',  # Siamese preprocessing (no binarization)
+        model_type='dagam',  # CRITICAL: Use DaGAM preprocessing (inversion + CLAHE + [-1,1])
         target_size=(224, 224),  # Standard transformer input size
-        resize=True,  # CRITICAL: Must resize for consistent input
+        resize=True,
+        grayscale=True,
+        normalize=True,
+        denoise=False,  # Keep simple like training
+        binarize=False,  # NO binarization - preserves stroke intensity
+        contrast_enhance=True,  # CLAHE enabled
+        remove_borders=True
+    )
+    logger.info(f"✓ DaGAM Classifier preprocessor: model_type='dagam' (inversion + CLAHE + [-1,1])")
+
+    # Simple Classifier preprocessor - standard preprocessing without inversion
+    _preprocessors["simple_classifier"] = SignaturePreprocessor(
+        model_type='siamese',  # Standard siamese preprocessing
+        target_size=(224, 224),
+        resize=True,
         grayscale=True,
         normalize=True,
         denoise=True,
-        binarize=False,  # CRITICAL: NO binarization - preserves stroke intensity
+        binarize=False,
         contrast_enhance=False,
         remove_borders=True
     )
-    logger.info(f"✓ DaGAM Classifier preprocessor: resize=True, target_size=(224,224), binarize=False")
+    logger.info(f"✓ Simple Classifier preprocessor: model_type='siamese' (standard preprocessing)")
 
     # Initialize verification engine
     _verification_engine = VerificationEngine(
@@ -265,7 +297,7 @@ def initialize_services(settings: Settings):
         logger.info("✓ Debug visualizer initialized (disabled)")
 
     logger.info(f"✓ Loaded Siamese models: {list(_models.keys())}")
-    logger.info(f"✓ DaGAM Classifier: {'loaded' if _classifier is not None else 'not loaded'}")
+    logger.info(f"✓ Loaded Classifiers: {list(_classifiers.keys())}")
     logger.info(f"✓ Default model: {_default_model_type}")
 
 
@@ -314,14 +346,26 @@ def get_model(model_type: Optional[str] = None) -> Union[SiameseNetwork, Siamese
     return _models[model_type]
 
 
-def get_classifier() -> Optional[DaGAMClassifier]:
+def get_classifier(classifier_type: str = "dagam") -> Optional[Union[DaGAMTransPaper, DaGAMClassifier, SimpleSignatureClassifier]]:
     """
-    Get the DaGAM classifier instance
+    Get the classifier instance by type
+
+    Args:
+        classifier_type: "dagam" for DaGAMTransPaper, "simple" for SimpleSignatureClassifier.
+                        Defaults to "dagam".
 
     Returns:
-        DaGAMClassifier if loaded, None otherwise
+        Classifier if loaded, None otherwise
     """
-    return _classifier
+    if classifier_type not in _classifiers:
+        # Fall back to dagam if available
+        if "dagam" in _classifiers:
+            return _classifiers["dagam"]
+        # Fall back to simple if dagam not available
+        if "simple" in _classifiers:
+            return _classifiers["simple"]
+        return None
+    return _classifiers[classifier_type]
 
 
 def get_preprocessor(model_type: Optional[str] = None) -> SignaturePreprocessor:
@@ -361,15 +405,15 @@ async def health_check():
     Returns service status, available models, and configuration
     """
     available = list(_models.keys())
-    if _classifier is not None:
-        available.append("dagam_classifier")
+    for clf_name in _classifiers.keys():
+        available.append(f"{clf_name}_classifier")
 
     return HealthResponse(
-        status="healthy" if len(_models) > 0 else "unhealthy",
+        status="healthy" if len(_models) > 0 or len(_classifiers) > 0 else "unhealthy",
         model_loaded=len(_models) > 0,
         model_type=_default_model_type,
         available_models=available,
-        classifier_loaded=_classifier is not None,
+        classifier_loaded=len(_classifiers) > 0,
         resize_enabled=_preprocessors.get(_default_model_type, _preprocessors.get("fixed")).resize if _preprocessors else True,
         timestamp=datetime.now().isoformat(),
         version="1.0.0"
@@ -696,10 +740,14 @@ async def verify_signature(request: VerificationRequest, http_request: Request):
 )
 async def classify_signature(request: ClassificationRequest, http_request: Request):
     """
-    Classify a single signature as genuine or forged using DaGAM-Trans
+    Classify a single signature as genuine or forged using DaGAM-Trans or Simple Classifier
 
     This is the paper's intended approach - NO reference signatures needed!
     The model directly predicts if the signature is genuine or forged.
+
+    Supported classifier types:
+    - "dagam": DaGAMTransPaper (transformer with global avg pooling) - RECOMMENDED
+    - "simple": SimpleSignatureClassifier (ResNet-18 based)
 
     RECOMMENDED for high-value transactions.
 
@@ -708,17 +756,30 @@ async def classify_signature(request: ClassificationRequest, http_request: Reque
     """
     start_time = time.time()
 
+    # Get classifier type from request (default to dagam)
+    classifier_type = request.classifier_type if request.classifier_type else "dagam"
+
+    # Get the appropriate classifier
+    classifier = get_classifier(classifier_type)
+
     # Check if classifier is loaded
-    if _classifier is None:
+    if classifier is None:
+        available = list(_classifiers.keys())
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="DaGAM classifier not loaded. Train with: python train_dagam_classifier.py"
+            detail=f"Classifier '{classifier_type}' not loaded. Available: {available}. "
+                   f"Train with: python train_dagam_classifier.py"
         )
 
-    preprocessor = get_preprocessor("dagam_classifier")
+    # Get the appropriate preprocessor based on classifier type
+    if classifier_type == "dagam":
+        preprocessor = get_preprocessor("dagam_classifier")
+    else:
+        preprocessor = get_preprocessor("simple_classifier")
+
     threshold = request.threshold if request.threshold is not None else 0.5
 
-    logger.info(f"Classification request: customer={request.customer_id}, threshold={threshold}")
+    logger.info(f"Classification request: customer={request.customer_id}, classifier={classifier_type}, threshold={threshold}")
 
     try:
         # Preprocess the single signature image
@@ -748,10 +809,10 @@ async def classify_signature(request: ClassificationRequest, http_request: Reque
             )
 
         # Classify the signature (single image - paper's approach!)
-        _classifier.eval()
+        classifier.eval()
 
         with torch.no_grad():
-            prediction, genuine_prob = _classifier.predict(sig_tensor)
+            prediction, genuine_prob = classifier.predict(sig_tensor)
 
             # Validate the outputs are not None
             if genuine_prob is None:
@@ -806,6 +867,7 @@ async def classify_signature(request: ClassificationRequest, http_request: Reque
             customer_id=request.customer_id,
             timestamp=datetime.now().isoformat(),
             processing_time_ms=round(processing_time, 2),
+            classifier_type=classifier_type,
             model_size=model_size
         )
 
@@ -817,7 +879,7 @@ async def classify_signature(request: ClassificationRequest, http_request: Reque
                 request_metadata=request.metadata
             )
 
-        logger.info(f"Classification result: {classification} (genuine={genuine_pct}, threshold={threshold})")
+        logger.info(f"Classification result: {classification} (classifier={classifier_type}, genuine={genuine_pct}, threshold={threshold})")
 
         return response
 
@@ -863,8 +925,11 @@ async def verify_with_classifier(request: VerificationRequest, http_request: Req
     """
     start_time = time.time()
 
+    # Get dagam classifier
+    classifier = get_classifier("dagam")
+
     # Check if classifier is loaded
-    if _classifier is None:
+    if classifier is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="DaGAM classifier not loaded. Train with: python train_dagam_classifier.py"
@@ -924,17 +989,17 @@ async def verify_with_classifier(request: VerificationRequest, http_request: Req
         # 1. Classify test signature - is it genuine?
         # 2. Classify each reference - are they genuine?
         # 3. If test is genuine AND references are genuine -> accept
-        _classifier.eval()
+        classifier.eval()
 
         with torch.no_grad():
             # Classify test signature
-            _, test_genuine_prob = _classifier.predict(new_sig_tensor)
+            _, test_genuine_prob = classifier.predict(new_sig_tensor)
             test_prob = test_genuine_prob.item()
 
             # Classify reference signatures
             ref_probs = []
             for ref_tensor in reference_tensors:
-                _, ref_genuine_prob = _classifier.predict(ref_tensor)
+                _, ref_genuine_prob = classifier.predict(ref_tensor)
                 ref_probs.append(ref_genuine_prob.item())
 
             # Average reference probability

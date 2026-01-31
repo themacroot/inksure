@@ -25,11 +25,11 @@ model:
   convnext_weights_path: "weights/signet_convnext.pth"  # ConvNeXt weights
 
   # DaGAM-Trans Classifier (Paper's intended architecture - RECOMMENDED)
-  dagam_classifier_path: "weights/dagam_classifier.pth"
+  dagam_classifier_path: "weights/dagam_paper.pth"
 
   # Model sizes
   convnext_size: "signature"  # "signature", "tiny", "small", "base"
-  dagam_size: "large"  # "small", "base", "large"
+  dagam_size: "base"  # "small", "base", "large" - MUST match trained weights!
 
 # Forensic Feature Extraction (human forensic examiner heuristics)
 # These features augment deep learning models for enhanced forgery detection

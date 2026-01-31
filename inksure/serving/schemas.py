@@ -83,6 +83,13 @@ class ClassificationRequest(BaseModel):
     """
     customer_id: str = Field(..., description="Unique customer identifier", min_length=3)
     signature_image: str = Field(..., description="Base64 encoded signature image to classify", min_length=100)
+    classifier_type: Optional[str] = Field(
+        default="dagam",
+        description="""Classifier type to use:
+        - 'dagam': DaGAMTransPaper (transformer with global avg pooling) - RECOMMENDED
+        - 'simple': SimpleSignatureClassifier (ResNet-18 based)
+        If not specified, uses 'dagam'."""
+    )
     model_size: Optional[str] = Field(
         default=None,
         description="DaGAM model size: 'small', 'base', or 'large'. If not specified, uses server default."
@@ -104,7 +111,8 @@ class ClassificationRequest(BaseModel):
             "example": {
                 "customer_id": "CUST123456",
                 "signature_image": "data:image/png;base64,iVBORw0KGgoAAAANS...",
-                "model_size": "large",
+                "classifier_type": "dagam",
+                "model_size": "base",
                 "threshold": 0.5,
                 "metadata": {"device_id": "mobile_app_v2.1", "transaction_id": "TXN789"}
             }
@@ -127,6 +135,7 @@ class ClassificationResponse(BaseModel):
     customer_id: str = Field(..., description="Customer identifier from request")
     timestamp: str = Field(..., description="Timestamp of classification")
     processing_time_ms: Optional[float] = Field(None, description="Processing time in milliseconds")
+    classifier_type: str = Field(default="dagam", description="Classifier type used: 'dagam' or 'simple'")
     model_size: str = Field(default="base", description="DaGAM model size used")
 
     model_config = {
@@ -142,7 +151,8 @@ class ClassificationResponse(BaseModel):
                 "customer_id": "CUST123456",
                 "timestamp": "2026-01-30T12:00:00Z",
                 "processing_time_ms": 156.3,
-                "model_size": "large"
+                "classifier_type": "dagam",
+                "model_size": "base"
             }
         }
     }

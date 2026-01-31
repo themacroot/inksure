@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-DaGAM-Trans Single-Image Classifier Training Script
+DaGAM-Trans Single-Image Classifier Training Script (Production-Ready)
 
-Trains the DaGAMClassifier using single-image classification as per the paper:
+Trains the DaGAMTransPaper classifier using single-image classification as per the paper:
 "DaGAM-Trans: Dual graph attention module-based transformer for
 offline signature forgery detection"
 
@@ -12,8 +12,13 @@ Paper Approach:
 - Loss: Cross-entropy
 - Method: Direct classification (NOT Siamese/pairwise)
 
+Key Preprocessing (CRITICAL for learning):
+- Invert images: strokes become WHITE on BLACK background
+- Apply CLAHE contrast enhancement
+- Normalize to [-1, 1] range
+
 Usage:
-    python train_dagam_classifier.py --epochs 350 --batch-size 64
+    python train_dagam_classifier.py --epochs 100 --batch-size 32
     python train_dagam_classifier.py --model-size large --epochs 200
 """
 import sys
@@ -30,13 +35,13 @@ from loguru import logger
 from PIL import Image
 import random
 import time
+import cv2
 
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent))
 
-# Import from new modular structure
-from inksure.models.classifier import DaGAMClassifier
-from inksure.core.preprocessing import SignaturePreprocessor
+# Import from new modular structure - use the working DaGAMTransPaper model
+from inksure.models.classifier import DaGAMTransPaper
 from inksure.config import Settings
 
 
@@ -48,162 +53,158 @@ class SignatureClassificationDataset(Dataset):
     - label = 1: genuine signature
     - label = 0: forged signature
 
-    This is the CORRECT approach per the DaGAM-Trans paper.
+    CRITICAL Preprocessing for DaGAM-Trans (matches train_dagam_paper.py):
+    1. Crop to content using Otsu threshold
+    2. Invert images: strokes are WHITE on BLACK background
+    3. Apply CLAHE contrast enhancement
+    4. Resize to 224x224 with black canvas
+    5. Normalize to [-1, 1] range
     """
 
     def __init__(
         self,
         data_dir: str,
-        target_size: Tuple[int, int] = (224, 224),  # Standard transformer input
+        target_size: Tuple[int, int] = (224, 224),
         augment: bool = True,
-        use_dagam_preprocessing: bool = True  # Use DaGAM preprocessing by default for DaGAMClassifier
+        is_training: bool = True
     ):
         self.data_dir = Path(data_dir)
         self.target_size = target_size
-        self.augment = augment
-
-        # For DaGAM-Trans: DON'T use binarization - it destroys discriminative features!
-        # The paper may have used different data or preprocessing.
-        # For signature verification, we need to preserve stroke intensity variations.
-
-        self.preprocessor = SignaturePreprocessor(
-            model_type='graph',  # Use siamese preprocessing (no binarization)
-            target_size=target_size,
-            resize=True,
-            binarize=False,  # CRITICAL: Don't binarize - preserves stroke intensity
-            contrast_enhance=False,
-            denoise=True,
-            remove_borders=True
-        )
-
+        self.augment = augment and is_training
+        self.is_training = is_training
         self.samples = []
         self._load_samples()
 
     def _load_samples(self):
         """Load individual signature images with labels"""
-        # Structure: data_dir/person_XXX/genuine_*.png, forged_*.png
         persons = sorted([d for d in self.data_dir.iterdir() if d.is_dir()])
-
-        logger.info(f"Found {len(persons)} persons in dataset")
 
         genuine_count = 0
         forged_count = 0
 
         for person_dir in persons:
-            # Load genuine signatures: label = 1
-            genuine_sigs = list(person_dir.glob("genuine_*.png"))
-            for sig_path in genuine_sigs:
-                self.samples.append({
-                    'path': sig_path,
-                    'label': 1  # Genuine
-                })
+            for sig_path in person_dir.glob("genuine_*.png"):
+                self.samples.append({'path': str(sig_path), 'label': 1})
                 genuine_count += 1
 
-            # Load forged signatures: label = 0
-            forged_sigs = list(person_dir.glob("forged_*.png"))
-            for sig_path in forged_sigs:
-                self.samples.append({
-                    'path': sig_path,
-                    'label': 0  # Forged
-                })
+            for sig_path in person_dir.glob("forged_*.png"):
+                self.samples.append({'path': str(sig_path), 'label': 0})
                 forged_count += 1
 
-        logger.info(f"Found {genuine_count} genuine and {forged_count} forged signatures")
+        logger.info(f"Loaded {genuine_count} genuine, {forged_count} forged from {len(persons)} persons")
 
-        # Balance the dataset (undersample majority class)
-        genuine_samples = [s for s in self.samples if s['label'] == 1]
-        forged_samples = [s for s in self.samples if s['label'] == 0]
-
-        min_count = min(len(genuine_samples), len(forged_samples))
-        if min_count > 0:
-            random.shuffle(genuine_samples)
-            random.shuffle(forged_samples)
-            self.samples = genuine_samples[:min_count] + forged_samples[:min_count]
+        if self.is_training:
             random.shuffle(self.samples)
-
-        logger.info(f"Balanced dataset: {len(self.samples)} total samples ({min_count} per class)")
 
     def __len__(self):
         return len(self.samples)
 
+    def preprocess(self, image: np.ndarray) -> np.ndarray:
+        """
+        Preprocessing for DaGAM-Trans - matches train_dagam_paper.py exactly.
+
+        Key steps:
+        1. Crop to content
+        2. INVERT (strokes white on black)
+        3. CLAHE contrast enhancement
+        4. Resize with black canvas
+        5. Normalize to [-1, 1]
+        """
+        if len(image.shape) == 3:
+            image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+
+        # Crop to content using Otsu threshold
+        _, binary = cv2.threshold(image, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        coords = cv2.findNonZero(binary)
+
+        if coords is not None and len(coords) > 0:
+            x, y, w, h = cv2.boundingRect(coords)
+            pad = 15
+            x, y = max(0, x - pad), max(0, y - pad)
+            w = min(image.shape[1] - x, w + 2 * pad)
+            h = min(image.shape[0] - y, h + 2 * pad)
+            image = image[y:y+h, x:x+w]
+
+        # CRITICAL: Invert so strokes are white (high values) on black background
+        image = 255 - image
+
+        # Apply CLAHE for contrast enhancement
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        image = clahe.apply(image)
+
+        # Resize maintaining aspect ratio
+        th, tw = self.target_size
+        oh, ow = image.shape
+        scale = min(tw / ow, th / oh) * 0.85
+        nw, nh = max(1, int(ow * scale)), max(1, int(oh * scale))
+
+        resized = cv2.resize(image, (nw, nh),
+                            interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+
+        # Center on BLACK canvas (since we inverted, background is now black)
+        canvas = np.zeros((th, tw), dtype=np.uint8)
+        yo, xo = (th - nh) // 2, (tw - nw) // 2
+        canvas[yo:yo+nh, xo:xo+nw] = resized
+
+        # Normalize to [-1, 1] range
+        image_float = canvas.astype(np.float32) / 255.0
+        image_float = (image_float - 0.5) / 0.5  # Range [-1, 1]
+
+        return image_float
+
     def _apply_augmentation(self, img: np.ndarray) -> np.ndarray:
-        """
-        Apply augmentation as per DaGAM-Trans paper:
-        - Random rotation (±15°)
-        - Random translation (±10%)
-        - Random scaling (0.9-1.1)
-        - Random horizontal flip (low probability for signatures)
-        """
-        import cv2
+        """Augmentation for images in [-1, 1] range."""
+        if not self.augment:
+            return img
 
         h, w = img.shape[:2]
 
-        # Random rotation (±15 degrees)
-        if random.random() < 0.5:
-            angle = random.uniform(-15, 15)
-            center = (w // 2, h // 2)
-            M = cv2.getRotationMatrix2D(center, angle, 1.0)
-            img = cv2.warpAffine(img, M, (w, h), borderMode=cv2.BORDER_REPLICATE)
+        # Random rotation (±8 degrees)
+        if random.random() < 0.3:
+            angle = random.uniform(-8, 8)
+            M = cv2.getRotationMatrix2D((w/2, h/2), angle, 1.0)
+            img = cv2.warpAffine(img, M, (w, h),
+                                borderMode=cv2.BORDER_CONSTANT, borderValue=-1.0)
 
-        # Random translation (±10% of image size)
-        if random.random() < 0.5:
-            tx = random.uniform(-0.1, 0.1) * w
-            ty = random.uniform(-0.1, 0.1) * h
-            M = np.float32([[1, 0, tx], [0, 1, ty]])
-            img = cv2.warpAffine(img, M, (w, h), borderMode=cv2.BORDER_REPLICATE)
+        # Random brightness/contrast
+        if random.random() < 0.4:
+            alpha = random.uniform(0.85, 1.15)
+            beta = random.uniform(-0.15, 0.15)
+            img = np.clip(alpha * img + beta, -1, 1)
 
-        # Random scaling (0.9-1.1)
-        if random.random() < 0.5:
-            scale = random.uniform(0.9, 1.1)
-            new_h, new_w = int(h * scale), int(w * scale)
-            img = cv2.resize(img, (new_w, new_h))
-            # Pad or crop back to original size
-            if scale > 1:
-                # Crop center
-                start_h = (new_h - h) // 2
-                start_w = (new_w - w) // 2
-                img = img[start_h:start_h+h, start_w:start_w+w]
-            else:
-                # Pad to original size
-                pad_h = (h - new_h) // 2
-                pad_w = (w - new_w) // 2
-                img = cv2.copyMakeBorder(img, pad_h, h-new_h-pad_h, pad_w, w-new_w-pad_w,
-                                        cv2.BORDER_REPLICATE)
+        # Random noise
+        if random.random() < 0.2:
+            noise = np.random.normal(0, 0.05, img.shape)
+            img = np.clip(img + noise, -1, 1)
 
-        # Ensure correct size
-        if img.shape[:2] != (h, w):
-            img = cv2.resize(img, (w, h))
-
-        return img
+        return img.astype(np.float32)
 
     def __getitem__(self, idx):
         sample = self.samples[idx]
 
-        # Load image
-        img_pil = Image.open(str(sample['path']))
-        img_np = np.array(img_pil)
+        img = cv2.imread(sample['path'], cv2.IMREAD_GRAYSCALE)
+        if img is None:
+            raise ValueError(f"Could not load: {sample['path']}")
 
-        # Apply augmentation during training
+        # Use the exact same preprocessing as train_dagam_paper.py
+        img_processed = self.preprocess(img)
+
+        # Apply augmentation
         if self.augment:
-            img_np = self._apply_augmentation(img_np)
+            img_processed = self._apply_augmentation(img_processed)
 
-        # Preprocess
-        img_processed = self.preprocessor.preprocess(img_np)
+        tensor = torch.from_numpy(img_processed).float().unsqueeze(0)
+        label = torch.tensor(sample['label'], dtype=torch.long)
 
-        # Convert to tensor
-        img_tensor = torch.from_numpy(img_processed).float().unsqueeze(0)
-        label = torch.tensor(sample['label'], dtype=torch.long)  # CrossEntropyLoss expects long
-
-        return img_tensor, label
+        return tensor, label
 
 
 def train_epoch(
-    model: DaGAMClassifier,
+    model: DaGAMTransPaper,
     train_loader: DataLoader,
     criterion: nn.Module,
     optimizer: optim.Optimizer,
     device: torch.device,
-    scheduler: Optional[optim.lr_scheduler._LRScheduler] = None,
     scaler: Optional[torch.cuda.amp.GradScaler] = None,
     use_amp: bool = True
 ) -> Dict[str, float]:
@@ -214,33 +215,25 @@ def train_epoch(
     total = 0
 
     for batch_idx, (images, labels) in enumerate(train_loader):
-        # Verify tensor shapes on first batch
-        if batch_idx == 0:
-            logger.info(f"  First batch shapes: images={images.shape}, labels={labels.shape}")
-            logger.info(f"  Value range: images=[{images.min():.3f}, {images.max():.3f}]")
-            logger.info(f"  Labels distribution: {labels.unique(return_counts=True)}")
-
         images = images.to(device)
-        labels = labels.long().to(device)  # CrossEntropyLoss expects long labels
+        labels = labels.long().to(device)
 
         optimizer.zero_grad()
 
         if use_amp and scaler is not None:
             with torch.cuda.amp.autocast():
-                logits = model(images)  # Single image input!
+                logits = model(images)
                 loss = criterion(logits, labels)
 
             scaler.scale(loss).backward()
-            # Gradient clipping to prevent explosion
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             scaler.step(optimizer)
             scaler.update()
         else:
-            logits = model(images)  # Single image input!
+            logits = model(images)
             loss = criterion(logits, labels)
             loss.backward()
-            # Gradient clipping to prevent explosion
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
 
@@ -251,23 +244,11 @@ def train_epoch(
         correct += (preds == labels).sum().item()
         total += labels.size(0)
 
-        if (batch_idx + 1) % 10 == 0:
+        if (batch_idx + 1) % 20 == 0:
             logger.info(
                 f"  Batch [{batch_idx + 1}/{len(train_loader)}] | "
                 f"Loss: {loss.item():.4f} | Acc: {correct/total:.2%}"
             )
-            # Debug: Log sample logits and labels to verify model is learning
-            if (batch_idx + 1) % 50 == 0:
-                with torch.no_grad():
-                    probs = torch.softmax(logits, dim=1)
-                    logger.debug(f"    Logits sample: {logits[0].cpu().tolist()}")
-                    logger.debug(f"    Probs sample: {probs[0].cpu().tolist()}")
-                    logger.debug(f"    Labels sample: {labels[:min(5, len(labels))].cpu().tolist()}")
-
-                    # Monitor logit magnitudes
-                    logit_range = logits.abs().max().item()
-                    logit_std = logits.std().item()
-                    logger.debug(f"    📈 Logit range: {logit_range:.3f}, std: {logit_std:.3f}")
 
     return {
         'loss': total_loss / len(train_loader),
@@ -276,7 +257,7 @@ def train_epoch(
 
 
 def validate(
-    model: DaGAMClassifier,
+    model: DaGAMTransPaper,
     val_loader: DataLoader,
     criterion: nn.Module,
     device: torch.device
@@ -289,27 +270,31 @@ def validate(
 
     all_preds = []
     all_labels = []
+    all_probs = []
 
     with torch.no_grad():
         for images, labels in val_loader:
             images = images.to(device)
             labels = labels.long().to(device)
 
-            logits = model(images)  # Single image input!
+            logits = model(images)
             loss = criterion(logits, labels)
 
             total_loss += loss.item()
 
+            probs = F.softmax(logits, dim=1)
             preds = torch.argmax(logits, dim=1)
             correct += (preds == labels).sum().item()
             total += labels.size(0)
 
             all_preds.extend(preds.cpu().numpy())
             all_labels.extend(labels.cpu().numpy())
+            all_probs.extend(probs[:, 1].cpu().numpy())  # Probability of genuine
 
     # Calculate metrics
     all_preds = np.array(all_preds)
     all_labels = np.array(all_labels)
+    all_probs = np.array(all_probs)
 
     # True positives, false positives, etc.
     tp = ((all_preds == 1) & (all_labels == 1)).sum()
@@ -322,8 +307,15 @@ def validate(
     f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0
 
     # False Acceptance Rate (FAR) and False Rejection Rate (FRR)
-    far = fp / (fp + tn) if (fp + tn) > 0 else 0  # Forged accepted as genuine
-    frr = fn / (fn + tp) if (fn + tp) > 0 else 0  # Genuine rejected as forged
+    far = fp / (fp + tn) if (fp + tn) > 0 else 0
+    frr = fn / (fn + tp) if (fn + tp) > 0 else 0
+
+    # Probability separation (key metric for learning quality)
+    genuine_probs = all_probs[all_labels == 1]
+    forged_probs = all_probs[all_labels == 0]
+    separation = abs(genuine_probs.mean() - forged_probs.mean()) if len(genuine_probs) > 0 and len(forged_probs) > 0 else 0
+    genuine_prob_mean = genuine_probs.mean() if len(genuine_probs) > 0 else 0
+    forged_prob_mean = forged_probs.mean() if len(forged_probs) > 0 else 0
 
     return {
         'loss': total_loss / len(val_loader),
@@ -332,12 +324,15 @@ def validate(
         'recall': recall,
         'f1': f1,
         'far': far,
-        'frr': frr
+        'frr': frr,
+        'separation': separation,
+        'genuine_prob': genuine_prob_mean,
+        'forged_prob': forged_prob_mean
     }
 
 
 def evaluate_on_test(
-    model: DaGAMClassifier,
+    model: DaGAMTransPaper,
     test_dir: str,
     target_size: Tuple[int, int],
     batch_size: int,
@@ -348,7 +343,7 @@ def evaluate_on_test(
     Evaluate model on test set
 
     Args:
-        model: Trained DaGAMClassifier
+        model: Trained DaGAMTransPaper
         test_dir: Test data directory
         target_size: Image target size
         batch_size: Batch size for evaluation
@@ -362,9 +357,9 @@ def evaluate_on_test(
     logger.info("EVALUATING ON TEST SET")
     logger.info("=" * 70)
 
-    # Create test dataset
+    # Create test dataset with DaGAM preprocessing
     test_dataset = SignatureClassificationDataset(
-        test_dir, target_size, augment=False, use_dagam_preprocessing=True
+        test_dir, target_size, augment=False, is_training=False
     )
 
     if len(test_dataset) == 0:
@@ -477,27 +472,27 @@ def train_classifier(
     train_dir: str,
     val_dir: str,
     model_size: str = "base",
-    epochs: int = 350,  # Paper default
-    batch_size: int = 32,  # Reduced for transformer model
-    learning_rate: float = 1e-3,
+    epochs: int = 100,  # Reduced from 350 - converges faster with proper preprocessing
+    batch_size: int = 32,
+    learning_rate: float = 3e-4,  # Paper default
     weight_decay: float = 1e-4,
-    dropout: float = 0.3,
+    dropout: float = 0.1,  # Lower dropout for transformer
     save_path: str = "weights/dagam_classifier.pth",
     use_amp: bool = True,
     num_workers: int = 4,
-    early_stop_patience: int = 50,  # Increased for 350-epoch training
-    target_size: Tuple[int, int] = (224, 224)  # Standard transformer input size
-) -> DaGAMClassifier:
+    early_stop_patience: int = 20,
+    target_size: Tuple[int, int] = (224, 224)
+) -> DaGAMTransPaper:
     """
-    Train DaGAM Classifier
+    Train DaGAM-Trans Classifier (Production-Ready)
 
     Args:
         train_dir: Training data directory
         val_dir: Validation data directory
         model_size: Model size ("small", "base", "large")
-        epochs: Number of epochs
+        epochs: Number of epochs (100 is usually sufficient)
         batch_size: Batch size
-        learning_rate: Learning rate
+        learning_rate: Learning rate (paper default: 3e-4)
         weight_decay: Weight decay for regularization
         dropout: Dropout rate
         save_path: Path to save model
@@ -507,7 +502,7 @@ def train_classifier(
         target_size: Target image size
 
     Returns:
-        Trained DaGAMClassifier
+        Trained DaGAMTransPaper model
     """
     # Set random seeds
     random.seed(1337)
@@ -522,15 +517,13 @@ def train_classifier(
         logger.info(f"GPU: {torch.cuda.get_device_name(0)}")
         torch.backends.cudnn.benchmark = True
 
-    # Create datasets
-    logger.info("Loading datasets...")
-    # DaGAM-Trans paper requires graph preprocessing with proper resizing
-    # Augmentation is applied during training only
+    # Create datasets with DaGAM preprocessing
+    logger.info("Loading datasets with DaGAM preprocessing (inversion + CLAHE)...")
     train_dataset = SignatureClassificationDataset(
-        train_dir, target_size, augment=True, use_dagam_preprocessing=True
+        train_dir, target_size, augment=True, is_training=True
     )
     val_dataset = SignatureClassificationDataset(
-        val_dir, target_size, augment=False, use_dagam_preprocessing=True  # No augmentation for validation
+        val_dir, target_size, augment=False, is_training=False
     )
 
     train_loader = DataLoader(
@@ -552,9 +545,9 @@ def train_classifier(
     logger.info(f"Training samples: {len(train_dataset)}")
     logger.info(f"Validation samples: {len(val_dataset)}")
 
-    # Create model
-    logger.info(f"Creating DaGAMClassifier (size={model_size})")
-    model = DaGAMClassifier(
+    # Create model - use DaGAMTransPaper (the working implementation)
+    logger.info(f"Creating DaGAMTransPaper (size={model_size})")
+    model = DaGAMTransPaper(
         model_size=model_size,
         dropout=dropout
     ).to(device)
@@ -562,35 +555,30 @@ def train_classifier(
     params = sum(p.numel() for p in model.parameters())
     logger.info(f"Model parameters: {params:,}")
 
-    # Loss function - CrossEntropyLoss with label smoothing
-    # Label smoothing helps prevent overconfident predictions and improves generalization
-    criterion = nn.CrossEntropyLoss(label_smoothing=0.1)
+    # Loss function - CrossEntropyLoss
+    criterion = nn.CrossEntropyLoss()
 
     # Optimizer - AdamW works well for transformers
     optimizer = optim.AdamW(
         model.parameters(),
         lr=learning_rate,
         weight_decay=weight_decay,
-        betas=(0.9, 0.999)  # Standard transformer betas
+        betas=(0.9, 0.999)
     )
 
-    # Learning rate scheduler - Paper uses decay every 5 epochs
-    scheduler = optim.lr_scheduler.StepLR(
-        optimizer,
-        step_size=5,  # Decay every 5 epochs as per paper
-        gamma=0.9     # Decay factor
-    )
+    # Learning rate scheduler - Cosine annealing (better than StepLR for transformers)
+    scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
 
     # Mixed precision
     scaler = torch.cuda.amp.GradScaler() if use_amp and torch.cuda.is_available() else None
 
     # Training loop
-    best_val_loss = float('inf')
     best_f1 = 0.0
+    best_acc = 0.0
     patience_counter = 0
 
     logger.info("=" * 70)
-    logger.info("Starting DaGAM Classifier Training")
+    logger.info("Starting DaGAM-Trans Classifier Training")
     logger.info("=" * 70)
 
     for epoch in range(epochs):
@@ -601,89 +589,35 @@ def train_classifier(
 
         # Train
         train_metrics = train_epoch(
-            model, train_loader, criterion, optimizer, device, scheduler, scaler, use_amp
+            model, train_loader, criterion, optimizer, device, scaler, use_amp
         )
 
         # Validate
         val_metrics = validate(model, val_loader, criterion, device)
 
-        # Step scheduler after validation (every epoch)
-        if scheduler is not None:
-            scheduler.step()
-
+        # Step scheduler
+        scheduler.step()
 
         epoch_time = time.time() - epoch_start
 
-        # Log metrics with emphasis on FAR/FRR (paper's key metrics)
-        logger.info(f"\nEpoch {epoch + 1} Summary:")
-        logger.info(f"  Train Loss: {train_metrics['loss']:.4f} | Train Acc: {train_metrics['accuracy']:.2%}")
-        logger.info(f"  Val Loss: {val_metrics['loss']:.4f} | Val Acc: {val_metrics['accuracy']:.2%}")
-        logger.info(f"  F1 Score: {val_metrics['f1']:.4f} | Precision: {val_metrics['precision']:.4f} | Recall: {val_metrics['recall']:.4f}")
-        # FAR/FRR are the key metrics in signature verification (paper focus)
-        logger.info(f"  🎯 FAR: {val_metrics['far']:.4f} (False Accept) | FRR: {val_metrics['frr']:.4f} (False Reject)")
-        eer_approx = (val_metrics['far'] + val_metrics['frr']) / 2
-        logger.info(f"  📊 EER (approx): {eer_approx:.4f} | LR: {scheduler.get_last_lr()[0]:.2e} | Time: {epoch_time:.1f}s")
+        # Log metrics
+        logger.info(f"Train: Loss={train_metrics['loss']:.4f}, Acc={train_metrics['accuracy']:.2%}")
+        logger.info(f"Val: Loss={val_metrics['loss']:.4f}, Acc={val_metrics['accuracy']:.2%}")
+        logger.info(f"F1={val_metrics['f1']:.4f}, Prec={val_metrics['precision']:.4f}, Rec={val_metrics['recall']:.4f}")
+        logger.info(f"Separation: {val_metrics['separation']:.4f} (genuine={val_metrics['genuine_prob']:.3f}, forged={val_metrics['forged_prob']:.3f})")
+        logger.info(f"FAR={val_metrics['far']:.4f}, FRR={val_metrics['frr']:.4f}")
+        logger.info(f"LR: {scheduler.get_last_lr()[0]:.2e} | Time: {epoch_time:.1f}s")
 
-        # =====================================================================
-        # EMBEDDING QUALITY MONITORING (detect embedding collapse)
-        # =====================================================================
-        if (epoch + 1) % 10 == 0 or epoch < 5:  # Log frequently early, then every 10 epochs
-            model.eval()
-            with torch.no_grad():
-                # Get a small sample batch for analysis (single-image format)
-                sample_batch = next(iter(val_loader))
-                images, labels = sample_batch
-                images = images[:16].to(device)  # Sample of 16 images
-                labels = labels[:16].to(device)
+        # Check for low separation (model not learning)
+        if epoch < 5 and val_metrics['separation'] < 0.1:
+            logger.warning("⚠️ LOW SEPARATION - model may not be learning!")
 
-                # Extract embeddings
-                embeddings = model.encoder(images)
+        # Check improvement
+        improved = val_metrics['f1'] > best_f1 + 0.001 or val_metrics['accuracy'] > best_acc + 0.001
 
-                # Compute statistics
-                emb_mean, emb_std = embeddings.mean().item(), embeddings.std().item()
-                emb_min, emb_max = embeddings.min().item(), embeddings.max().item()
-
-                # Separate genuine and forged embeddings
-                genuine_mask = labels == 1
-                forged_mask = labels == 0
-
-                if genuine_mask.any():
-                    genuine_emb = embeddings[genuine_mask]
-                    genuine_std = genuine_emb.std().item()
-                    genuine_mean = genuine_emb.mean().item()
-                else:
-                    genuine_std = genuine_mean = 0.0
-
-                if forged_mask.any():
-                    forged_emb = embeddings[forged_mask]
-                    forged_std = forged_emb.std().item()
-                    forged_mean = forged_emb.mean().item()
-                else:
-                    forged_std = forged_mean = 0.0
-
-                # Inter-class separation (key metric for classification)
-                if genuine_mask.any() and forged_mask.any():
-                    inter_class_dist = torch.norm(genuine_emb.mean(0) - forged_emb.mean(0), p=2).item()
-                else:
-                    inter_class_dist = 0.0
-
-                logger.info(f"  🧠 Embeddings: overall_std={emb_std:.4f}, range=[{emb_min:.3f}, {emb_max:.3f}]")
-                logger.info(f"  🧠 Genuine: mean={genuine_mean:.4f}, std={genuine_std:.4f}")
-                logger.info(f"  🧠 Forged: mean={forged_mean:.4f}, std={forged_std:.4f}")
-                logger.info(f"  🧠 Inter-class distance: {inter_class_dist:.4f}")
-
-                # WARNING: Detect embedding collapse
-                if emb_std < 0.1:
-                    logger.warning(f"  ⚠️  EMBEDDING COLLAPSE DETECTED! overall_std < 0.1")
-                if inter_class_dist < 0.5:
-                    logger.warning(f"  ⚠️  POOR CLASS SEPARATION! inter_class_dist < 0.5")
-
-            model.train()  # Return to training mode
-
-        # Save best model (by F1 score for balanced metric)
-        if val_metrics['f1'] > best_f1:
-            best_f1 = val_metrics['f1']
-            best_val_loss = val_metrics['loss']
+        if improved:
+            best_f1 = max(best_f1, val_metrics['f1'])
+            best_acc = max(best_acc, val_metrics['accuracy'])
             patience_counter = 0
 
             # Save model
@@ -698,43 +632,38 @@ def train_classifier(
                 'val_f1': val_metrics['f1'],
                 'val_accuracy': val_metrics['accuracy'],
                 'model_size': model_size,
-                'architecture_version': 'dagam_v2_gcn_gat'  # Version marker for compatibility
+                'architecture': 'DaGAMTransPaper'
             }, save_path)
 
-            logger.info(f"  ✓ NEW BEST MODEL! F1: {best_f1:.4f}")
+            logger.info(f"✓ Saved (F1={best_f1:.4f}, Acc={best_acc:.2%})")
         else:
             patience_counter += 1
-            logger.info(f"  No improvement ({patience_counter}/{early_stop_patience})")
-
-        # Early stopping
-        if patience_counter >= early_stop_patience:
-            logger.info(f"\nEarly stopping at epoch {epoch + 1}")
-            break
+            if patience_counter >= early_stop_patience:
+                logger.info(f"\nEarly stopping at epoch {epoch + 1}")
+                break
 
     logger.info("\n" + "=" * 70)
     logger.info("TRAINING COMPLETED!")
     logger.info("=" * 70)
     logger.info(f"Best F1 Score: {best_f1:.4f}")
+    logger.info(f"Best Accuracy: {best_acc:.2%}")
     logger.info(f"Model saved to: {save_path}")
 
-    # Load best model if it was saved during this training run
+    # Load best model
     if Path(save_path).exists() and best_f1 > 0:
         try:
             checkpoint = torch.load(save_path, map_location=device)
             model.load_state_dict(checkpoint['model_state_dict'])
             logger.info("Loaded best model from checkpoint")
-        except RuntimeError as e:
-            logger.warning(f"Could not load checkpoint (architecture mismatch?): {e}")
-            logger.info("Using model from final training epoch instead")
-    else:
-        logger.warning("No checkpoint saved (no improvement during training)")
+        except Exception as e:
+            logger.warning(f"Could not load checkpoint: {e}")
 
     return model
 
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Train DaGAM-Trans Classifier for Signature Forgery Detection"
+        description="Train DaGAM-Trans Classifier for Signature Forgery Detection (Production-Ready)"
     )
     parser.add_argument(
         "--train-dir",
@@ -760,25 +689,25 @@ def parse_args():
     parser.add_argument(
         "--epochs",
         type=int,
-        default=350,  # Paper uses 350 epochs for optimal results
-        help="Number of epochs (paper uses 350)"
+        default=100,
+        help="Number of epochs (100 usually sufficient with proper preprocessing)"
     )
     parser.add_argument(
         "--batch-size",
         type=int,
-        default=32,  # Reduced from 64 to handle larger transformer model
+        default=32,
         help="Batch size"
     )
     parser.add_argument(
         "--learning-rate",
         type=float,
-        default=1e-3,  # Paper uses 1e-3; 1e-4 is too low for training from scratch
-        help="Learning rate"
+        default=3e-4,
+        help="Learning rate (paper default: 3e-4)"
     )
     parser.add_argument(
         "--dropout",
         type=float,
-        default=0.3,
+        default=0.1,
         help="Dropout rate"
     )
     parser.add_argument(
@@ -797,6 +726,12 @@ def parse_args():
         action="store_true",
         help="Disable mixed precision training"
     )
+    parser.add_argument(
+        "--patience",
+        type=int,
+        default=20,
+        help="Early stopping patience"
+    )
     return parser.parse_args()
 
 
@@ -804,17 +739,21 @@ def main():
     args = parse_args()
 
     print("\n" + "=" * 70)
-    print("DaGAM-Trans Single-Image Classifier Training")
+    print("DaGAM-Trans Single-Image Classifier Training (Production-Ready)")
     print("Paper: 'DaGAM-Trans: Dual graph attention module-based transformer")
     print("        for offline signature forgery detection'")
-    print("Training Approach: Single-image classification (paper's method)")
     print("=" * 70)
+    print("\nKey Preprocessing (CRITICAL for learning):")
+    print("  - Invert images: strokes WHITE on BLACK background")
+    print("  - Apply CLAHE contrast enhancement")
+    print("  - Normalize to [-1, 1] range")
 
     print("\nConfiguration:")
     print(f"  Model size: {args.model_size}")
     print(f"  Epochs: {args.epochs}")
     print(f"  Batch size: {args.batch_size}")
     print(f"  Learning rate: {args.learning_rate}")
+    print(f"  Dropout: {args.dropout}")
     print(f"  Train dir: {args.train_dir}")
     print(f"  Val dir: {args.val_dir}")
     print(f"  Test dir: {args.test_dir if args.test_dir else 'Not specified'}")
@@ -840,7 +779,8 @@ def main():
             dropout=args.dropout,
             save_path=args.save_path,
             use_amp=not args.no_amp,
-            num_workers=args.num_workers
+            num_workers=args.num_workers,
+            early_stop_patience=args.patience
         )
 
         # Evaluate on test set if provided
@@ -870,9 +810,9 @@ def main():
             print(f"  FRR: {test_metrics['frr']:.4f}")
 
         print("\nUsage:")
-        print("  from inksure.core import load_dagam_classifier")
-        print(f"  classifier = load_dagam_classifier('{args.save_path}')")
-        print("  is_genuine, confidence = classifier.verify(test_sig, [ref1, ref2])")
+        print("  from inksure.models.classifier import DaGAMTransPaper, load_dagam_paper")
+        print(f"  model = load_dagam_paper('{args.save_path}')")
+        print("  # For serving, use SignaturePreprocessor with model_type='dagam'")
 
         return 0
 
