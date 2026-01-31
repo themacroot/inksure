@@ -50,7 +50,7 @@ preprocessing:
   resize: true
   target_size: [155, 220]  # Only used if resize=true
   grayscale: true
-  normalize: true
+  normalize: false
   denoise: true
   # IMPORTANT: Binarization destroys discriminative features!
   # With binarize=true: genuine-forged similarity = 0.999 (BROKEN)

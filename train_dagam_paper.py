@@ -65,11 +65,18 @@ class SignatureDataset(Dataset):
         logger.info(f"Loaded {genuine_count} genuine, {forged_count} forged from {len(persons)} persons")
 
     def preprocess(self, image: np.ndarray) -> np.ndarray:
-        """Simple preprocessing - NO binarization."""
+        """
+        Preprocessing for signature verification.
+
+        Key changes for proper learning:
+        1. INVERT image so strokes are high values (white) on black background
+        2. Apply contrast enhancement to make strokes more visible
+        3. Proper normalization for neural network input
+        """
         if len(image.shape) == 3:
             image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
 
-        # Crop to content
+        # Crop to content using Otsu threshold
         _, binary = cv2.threshold(image, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
         coords = cv2.findNonZero(binary)
 
@@ -81,6 +88,14 @@ class SignatureDataset(Dataset):
             h = min(image.shape[0] - y, h + 2 * pad)
             image = image[y:y+h, x:x+w]
 
+        # CRITICAL: Invert so strokes are white (high values) on black background
+        # This is standard for signature recognition - strokes should be the signal
+        image = 255 - image
+
+        # Apply CLAHE for contrast enhancement (helps with faint strokes)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        image = clahe.apply(image)
+
         # Resize maintaining aspect ratio
         th, tw = self.target_size
         oh, ow = image.shape
@@ -90,14 +105,22 @@ class SignatureDataset(Dataset):
         resized = cv2.resize(image, (nw, nh),
                             interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
 
-        # Center on white canvas
-        canvas = np.ones((th, tw), dtype=np.uint8) * 255
+        # Center on BLACK canvas (since we inverted, background is now black)
+        canvas = np.zeros((th, tw), dtype=np.uint8)
         yo, xo = (th - nh) // 2, (tw - nw) // 2
         canvas[yo:yo+nh, xo:xo+nw] = resized
 
-        return canvas.astype(np.float32) / 255.0
+        # Convert to float and normalize to [0, 1]
+        image_float = canvas.astype(np.float32) / 255.0
+
+        # ImageNet-style normalization (mean=0.5, std=0.5 for grayscale)
+        # This centers the data around 0 which helps gradient flow
+        image_float = (image_float - 0.5) / 0.5  # Now in range [-1, 1]
+
+        return image_float
 
     def augment_image(self, image: np.ndarray) -> np.ndarray:
+        """Augmentation for normalized images in [-1, 1] range."""
         if not self.augment:
             return image
 
@@ -106,19 +129,20 @@ class SignatureDataset(Dataset):
             angle = random.uniform(-8, 8)
             h, w = image.shape
             M = cv2.getRotationMatrix2D((w/2, h/2), angle, 1.0)
+            # Border value is -1 (black in [-1,1] space)
             image = cv2.warpAffine(image, M, (w, h),
-                                   borderMode=cv2.BORDER_CONSTANT, borderValue=1.0)
+                                   borderMode=cv2.BORDER_CONSTANT, borderValue=-1.0)
 
-        # Random brightness/contrast
+        # Random brightness/contrast (adjusted for [-1,1] range)
         if random.random() < 0.4:
             alpha = random.uniform(0.85, 1.15)
-            beta = random.uniform(-0.08, 0.08)
-            image = np.clip(alpha * image + beta, 0, 1)
+            beta = random.uniform(-0.15, 0.15)
+            image = np.clip(alpha * image + beta, -1, 1)
 
         # Random noise
         if random.random() < 0.2:
-            noise = np.random.normal(0, 0.03, image.shape)
-            image = np.clip(image + noise, 0, 1)
+            noise = np.random.normal(0, 0.05, image.shape)
+            image = np.clip(image + noise, -1, 1)
 
         return image.astype(np.float32)
 
