@@ -1,11 +1,16 @@
 """
 Diagnostic test to understand why verification always succeeds
 """
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
 import torch
 import numpy as np
-from models.siamese_model import load_model
-from models.preprocessing import SignaturePreprocessor
-from utils.verification_engine import VerificationEngine
+from inksure.core import load_model
+from inksure.core.preprocessing_verification import SigNetPreprocessor
+from inksure.core import VerificationEngine
 from PIL import Image
 import io
 import base64
@@ -45,10 +50,8 @@ def test_verification_logic():
 
     # Initialize preprocessor
     print("\n[2] Initializing preprocessor...")
-    preprocessor = SignaturePreprocessor(
-        target_size=(150, 592),  # Must match model's expected input size
-        grayscale=True,
-        normalize=True
+    preprocessor = SigNetPreprocessor(
+        target_size=(155, 220),  # SigNet standard size
     )
 
     # Initialize verification engine
@@ -67,7 +70,7 @@ def test_verification_logic():
     sig1_base64 = create_signature_image(seed=42)
     sig1_tensor = preprocessor.preprocess_to_tensor(sig1_base64)
     print(f"DEBUG: sig1_tensor shape = {sig1_tensor.shape}")
-    print(f"DEBUG: Expected shape = (1, 1, 150, 592)")
+    print(f"DEBUG: Expected shape = (1, 1, 155, 220)")
 
     with torch.no_grad():
         emb1_a = model.get_embedding(sig1_tensor)

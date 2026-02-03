@@ -54,7 +54,18 @@ from ..models.classifier import (
     SimpleSignatureClassifier,
     load_simple_classifier,
 )
-from ..core.preprocessing import SignaturePreprocessor
+from ..core.preprocessing.preprocessing_classification import (
+    ClassificationPreprocessor,
+    DaGAMPreprocessor,
+    ResNetPreprocessor,
+)
+from ..core.preprocessing.preprocessing_verification import (
+    VerificationPreprocessor,
+    SigNetPreprocessor,
+    SigNetCNNPreprocessor,
+    SigNetFCNPreprocessor,
+    ConvNeXtPreprocessor,
+)
 from ..core.verification_engine import VerificationEngine
 from ..core.debug_visualizer import (
     DebugVisualizer,
@@ -73,7 +84,7 @@ router = APIRouter(prefix="/api/v1", tags=["signature-verification"])
 _models: Dict[str, Union[SiameseNetwork, SiameseNetworkFCN, SiameseNetworkConvNeXt]] = {}
 # Support multiple classifiers: 'dagam' -> DaGAMTransPaper, 'simple' -> SimpleSignatureClassifier
 _classifiers: Dict[str, Union[DaGAMTransPaper, DaGAMClassifier, SimpleSignatureClassifier]] = {}
-_preprocessors: Dict[str, SignaturePreprocessor] = {}
+_preprocessors: Dict[str, Union[VerificationPreprocessor, ClassificationPreprocessor]] = {}
 _verification_engine: Optional[VerificationEngine] = None
 _audit_logger: Optional[AuditLogger] = None
 _debug_visualizer: Optional[DebugVisualizer] = None
@@ -164,6 +175,35 @@ def initialize_services(settings: Settings):
     except Exception as e:
         logger.warning(f"Could not load ConvNeXt model: {e}")
 
+    # Load SigNet CNN model (alias for fixed, explicit naming)
+    try:
+        signet_cnn_weights = getattr(settings.model, 'signet_cnn_weights_path', settings.model.weights_path)
+        if Path(signet_cnn_weights).exists():
+            _models["signet_cnn"] = load_siamese_cnn(
+                weights_path=signet_cnn_weights,
+                embedding_dim=settings.model.embedding_dim,
+                dropout=settings.model.dropout,
+                input_size=settings.model.input_size,
+                device=_device
+            )
+            logger.info(f"✓ SigNet CNN model loaded from: {signet_cnn_weights}")
+    except Exception as e:
+        logger.warning(f"Could not load SigNet CNN model: {e}")
+
+    # Load SigNet FCN model (alias for fcn, explicit naming)
+    try:
+        signet_fcn_weights = getattr(settings.model, 'signet_fcn_weights_path', getattr(settings.model, 'fcn_weights_path', 'weights/signet_fcn_256.pth'))
+        if Path(signet_fcn_weights).exists():
+            _models["signet_fcn"] = load_siamese_fcn(
+                weights_path=signet_fcn_weights,
+                embedding_dim=settings.model.embedding_dim,
+                dropout=settings.model.dropout,
+                device=_device
+            )
+            logger.info(f"✓ SigNet FCN model loaded from: {signet_fcn_weights}")
+    except Exception as e:
+        logger.warning(f"Could not load SigNet FCN model: {e}")
+
     # NOTE: DaGAM Siamese wrapper REMOVED - it was incorrect architecture
     # DaGAM-Trans is a CLASSIFIER, not a Siamese network!
     # Use dagam_classifier for the paper's intended approach.
@@ -210,61 +250,79 @@ def initialize_services(settings: Settings):
         logger.warning(f"Could not load Simple classifier: {e}")
 
     # Create preprocessors for each model type
-    # FIXED model preprocessor - WITH resizing
-    _preprocessors["fixed"] = SignaturePreprocessor(
-        target_size=settings.preprocessing.target_size,
-        resize=True,  # MUST resize for fixed model
-        grayscale=settings.preprocessing.grayscale,
-        normalize=settings.preprocessing.normalize,
-        denoise=settings.preprocessing.denoise,
-        binarize=settings.preprocessing.binarize,
-        contrast_enhance=settings.preprocessing.contrast_enhance,
-        remove_borders=settings.preprocessing.remove_borders
-    )
-    logger.info(f"✓ Fixed preprocessor: resize=True, target_size={settings.preprocessing.target_size}")
+    # Using new modular preprocessors that EXACTLY match training pipelines
 
-    # FCN/ConvNeXt model preprocessors - WITHOUT resizing (preserve original size)
-    for model_name in ["fcn", "convnext"]:
-        _preprocessors[model_name] = SignaturePreprocessor(
-            target_size=settings.preprocessing.target_size,
-            resize=False,  # NO resize - preserves original size for better detail
-            grayscale=settings.preprocessing.grayscale,
-            normalize=settings.preprocessing.normalize,
-            denoise=settings.preprocessing.denoise,
-            binarize=settings.preprocessing.binarize,
-            contrast_enhance=settings.preprocessing.contrast_enhance,
-            remove_borders=settings.preprocessing.remove_borders
-        )
-    logger.info(f"✓ FCN/ConvNeXt preprocessors: resize=False (preserves original size)")
+    # ==========================================================================
+    # VERIFICATION PREPROCESSORS (Siamese networks)
+    # ==========================================================================
+
+    # FIXED model preprocessor - SigNet style (155x220, resize enabled)
+    _preprocessors["fixed"] = SigNetPreprocessor(
+        target_size=settings.preprocessing.target_size,
+        resize=True,
+        denoise=settings.preprocessing.denoise,
+        remove_borders=settings.preprocessing.remove_borders,
+    )
+    logger.info(f"✓ Fixed preprocessor (SigNet): resize=True, target_size={settings.preprocessing.target_size}")
+
+    # FCN model preprocessor - no resize to preserve original size
+    _preprocessors["fcn"] = ConvNeXtPreprocessor(
+        target_size=settings.preprocessing.target_size,
+        resize=False,  # FCN can handle any size
+        denoise=settings.preprocessing.denoise,
+        remove_borders=settings.preprocessing.remove_borders,
+    )
+    logger.info(f"✓ FCN preprocessor: resize=False (preserves original size)")
+
+    # ConvNeXt model preprocessor - no resize
+    _preprocessors["convnext"] = ConvNeXtPreprocessor(
+        target_size=settings.preprocessing.target_size,
+        resize=False,
+        denoise=settings.preprocessing.denoise,
+        remove_borders=settings.preprocessing.remove_borders,
+    )
+    logger.info(f"✓ ConvNeXt preprocessor: resize=False (preserves original size)")
+
+    # SigNet CNN preprocessor - fixed size input (155x220)
+    _preprocessors["signet_cnn"] = SigNetCNNPreprocessor(
+        target_size=settings.preprocessing.target_size,
+        denoise=settings.preprocessing.denoise,
+        remove_borders=settings.preprocessing.remove_borders,
+    )
+    logger.info(f"✓ SigNet CNN preprocessor: resize=True, target_size={settings.preprocessing.target_size}")
+
+    # SigNet FCN preprocessor - variable size input (no resize)
+    _preprocessors["signet_fcn"] = SigNetFCNPreprocessor(
+        denoise=settings.preprocessing.denoise,
+        remove_borders=settings.preprocessing.remove_borders,
+    )
+    logger.info(f"✓ SigNet FCN preprocessor: resize=False (preserves original size)")
+
+    # ==========================================================================
+    # CLASSIFICATION PREPROCESSORS (DaGAM, ResNet, etc.)
+    # These EXACTLY match training preprocessing from train_dagam_paper.py
+    # ==========================================================================
 
     # DaGAM Classifier preprocessor - MUST match training preprocessing exactly!
     # Uses: inversion (strokes white on black), CLAHE, [-1,1] normalization
-    _preprocessors["dagam_classifier"] = SignaturePreprocessor(
-        model_type='dagam',  # CRITICAL: Use DaGAM preprocessing (inversion + CLAHE + [-1,1])
+    # This uses DaGAMPreprocessor which exactly replicates train_dagam_paper.py
+    _preprocessors["dagam_classifier"] = DaGAMPreprocessor(
         target_size=(224, 224),  # Standard transformer input size
-        resize=True,
-        grayscale=True,
-        normalize=True,
-        denoise=False,  # Keep simple like training
-        binarize=False,  # NO binarization - preserves stroke intensity
-        contrast_enhance=True,  # CLAHE enabled
-        remove_borders=True
+        # All other settings use DaGAM defaults that match training:
+        # - invert=True (strokes white on black)
+        # - use_clahe=True with clipLimit=2.0, tileGridSize=(8, 8)
+        # - crop_padding=15 (matches training)
+        # - resize_scale_factor=0.85 (matches training)
+        # - normalize_range='minusone_one' ([-1, 1] range)
     )
-    logger.info(f"✓ DaGAM Classifier preprocessor: model_type='dagam' (inversion + CLAHE + [-1,1])")
+    logger.info(f"✓ DaGAM Classifier preprocessor: DaGAMPreprocessor (EXACTLY matches training)")
 
-    # Simple Classifier preprocessor - standard preprocessing without inversion
-    _preprocessors["simple_classifier"] = SignaturePreprocessor(
-        model_type='siamese',  # Standard siamese preprocessing
+    # Simple Classifier preprocessor - ResNet-18 based
+    _preprocessors["simple_classifier"] = ResNetPreprocessor(
         target_size=(224, 224),
-        resize=True,
-        grayscale=True,
-        normalize=True,
-        denoise=True,
-        binarize=False,
-        contrast_enhance=False,
-        remove_borders=True
+        # ResNet defaults: no inversion, no CLAHE, [0, 1] range
     )
-    logger.info(f"✓ Simple Classifier preprocessor: model_type='siamese' (standard preprocessing)")
+    logger.info(f"✓ Simple Classifier preprocessor: ResNetPreprocessor (standard preprocessing)")
 
     # Initialize verification engine
     _verification_engine = VerificationEngine(
@@ -310,7 +368,7 @@ def get_model(model_type: Optional[str] = None) -> Union[SiameseNetwork, Siamese
     Get the Siamese model instance by type
 
     Args:
-        model_type: "fixed", "fcn", or "convnext". If None, uses default.
+        model_type: "fixed", "fcn", "convnext", "signet_cnn", or "signet_fcn". If None, uses default.
 
     Returns:
         The requested Siamese model
@@ -325,7 +383,7 @@ def get_model(model_type: Optional[str] = None) -> Union[SiameseNetwork, Siamese
     if model_type not in _models:
         available = list(_models.keys())
         # Provide helpful error message
-        valid_types = ['fixed', 'fcn', 'convnext']
+        valid_types = ['fixed', 'fcn', 'convnext', 'signet_cnn', 'signet_fcn']
         classifier_types = ['dagam_classifier']
 
         error_detail = f"Model type '{model_type}' not available. "
@@ -334,7 +392,7 @@ def get_model(model_type: Optional[str] = None) -> Union[SiameseNetwork, Siamese
         error_detail += f"For classification, use: {classifier_types}. "
 
         if model_type == 'siamese':
-            error_detail += "Note: 'siamese' is not a valid model_type. Use 'fixed', 'fcn', or 'convnext' instead."
+            error_detail += "Note: 'siamese' is not a valid model_type. Use 'fixed', 'fcn', 'convnext', 'signet_cnn', or 'signet_fcn' instead."
         elif model_type == 'dagam':
             error_detail += "Note: 'dagam' has been removed. Use 'dagam_classifier' instead."
 
@@ -368,15 +426,18 @@ def get_classifier(classifier_type: str = "dagam") -> Optional[Union[DaGAMTransP
     return _classifiers[classifier_type]
 
 
-def get_preprocessor(model_type: Optional[str] = None) -> SignaturePreprocessor:
+def get_preprocessor(model_type: Optional[str] = None) -> Union[VerificationPreprocessor, ClassificationPreprocessor]:
     """
     Get the preprocessor for the specified model type
 
     Args:
-        model_type: "fixed" or "fcn". If None, uses default.
+        model_type: Model type string:
+            - "fixed", "fcn", "convnext": Verification preprocessors (Siamese)
+            - "dagam_classifier", "simple_classifier": Classification preprocessors
+            If None, uses default.
 
     Returns:
-        The appropriate preprocessor
+        The appropriate preprocessor matching the model type
     """
     if model_type is None:
         model_type = _default_model_type

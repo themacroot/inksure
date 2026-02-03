@@ -23,21 +23,23 @@ import sys
 sys.path.insert(0, str(Path(__file__).parent))
 
 from inksure.core.dagam_trans import DaGAMClassifier
-from inksure.core.preprocessing import SignaturePreprocessor
+from inksure.core.preprocessing_classification import DaGAMPreprocessor
+from inksure.core.preprocessing_verification import VerificationPreprocessor
 
 
 def test_preprocessing_fix():
-    """Test Fix #1: Preprocessing resize=True for graph models"""
-    print("🔧 Testing Fix #1: Preprocessing resize=True for graph models")
+    """Test Fix #1: Preprocessing for DaGAM models"""
+    print("🔧 Testing Fix #1: DaGAM Preprocessing")
 
-    preprocessor = SignaturePreprocessor(model_type='graph')
+    preprocessor = DaGAMPreprocessor()
 
-    # Should be True for batching
-    assert preprocessor.resize == True, "❌ FAIL: resize should be True for graph models"
+    # Should have correct DaGAM settings
+    assert preprocessor.invert == True, "❌ FAIL: invert should be True for DaGAM"
     assert preprocessor.target_size == (224, 224), "❌ FAIL: target_size should be (224, 224)"
-    assert preprocessor.binarize == True, "❌ FAIL: binarize should be True for graph models"
+    assert preprocessor.use_clahe == True, "❌ FAIL: use_clahe should be True for DaGAM"
+    assert preprocessor.normalize_range == 'minusone_one', "❌ FAIL: normalize_range should be 'minusone_one'"
 
-    print("  ✅ resize=True ✅ target_size=(224,224) ✅ binarize=True")
+    print("  ✅ invert=True ✅ target_size=(224,224) ✅ use_clahe=True ✅ normalize=[-1,1]")
     return True
 
 

@@ -1,7 +1,12 @@
 """
 Integration test to verify the preprocessing pipeline works end-to-end
 """
-from models.preprocessing import SignaturePreprocessor
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from inksure.core.preprocessing_verification import SigNetPreprocessor
 import numpy as np
 import base64
 from PIL import Image
@@ -32,7 +37,7 @@ def test_preprocessing_pipeline():
     img_base64 = base64.b64encode(img_bytes).decode('utf-8')
 
     print("Initializing preprocessor...")
-    preprocessor = SignaturePreprocessor()
+    preprocessor = SigNetPreprocessor()
 
     try:
         print("Running preprocessing pipeline...")
@@ -43,11 +48,9 @@ def test_preprocessing_pipeline():
         print(f"  - Output dtype: {processed.dtype}")
         print(f"  - Value range: [{processed.min():.4f}, {processed.max():.4f}]")
 
-        # Verify expected output
-        assert len(processed.shape) == 4, f"Expected 4D tensor, got {len(processed.shape)}D"
-        assert processed.shape[0] == 1, f"Expected batch size 1, got {processed.shape[0]}"
-        assert processed.shape[1] == 1, f"Expected 1 channel (grayscale), got {processed.shape[1]}"
-        assert processed.shape[2] == 150, f"Expected height 150, got {processed.shape[2]}"
+        # Verify expected output - SigNet uses (155, 220) by default
+        assert len(processed.shape) == 2, f"Expected 2D array, got {len(processed.shape)}D"
+        assert processed.shape[0] == 155, f"Expected height 155, got {processed.shape[0]}"
         assert processed.shape[3] == 600, f"Expected width 600, got {processed.shape[3]}"
 
         print("\n✓ All validation checks passed!")

@@ -277,8 +277,8 @@ def train_model(
     val_dir: Optional[str] = None,
     config: Optional[TrainingConfig] = None,
     settings: Optional[Settings] = None,
-    model_type: Optional[Literal["fixed", "fcn", "convnext", "dagam"]] = None
-) -> Union[SiameseNetwork, SiameseNetworkFCN, SiameseNetworkConvNeXt, SiameseNetworkDaGAM]:
+    model_type: Optional[Literal["fixed", "fcn", "convnext"]] = None
+) -> Union[SiameseNetwork, SiameseNetworkFCN, SiameseNetworkConvNeXt]:
     """
     Train Siamese Network model
 
@@ -291,11 +291,12 @@ def train_model(
                    - "fixed": Original SigNet (requires resize to 155x220)
                    - "fcn": Fully Convolutional (any input size)
                    - "convnext": ConvNeXt-based encoder (modern, efficient)
-                   - "dagam": DaGAM-Trans with dual graph attention (recommended for high-value)
                    If None, uses settings.model.type or defaults to "fixed"
 
+                   Note: For DaGAM classifier training, use train_dagam_classifier.py
+
     Returns:
-        Trained model (SiameseNetwork or SiameseNetworkFCN)
+        Trained model (SiameseNetwork, SiameseNetworkFCN, or SiameseNetworkConvNeXt)
     """
     # Get configuration
     if config is None:
@@ -362,14 +363,10 @@ def train_model(
         dropout = settings.model.dropout
 
     if model_type == "dagam":
-        logger.info("Creating DaGAM-Trans model (dual graph attention, recommended for high-value)")
-        dagam_size = getattr(settings.model, 'dagam_size', 'base') if settings else 'base'
-        logger.info(f"  DaGAM size: {dagam_size}")
-        model = SiameseNetworkDaGAM(
-            embedding_dim=embedding_dim,
-            dropout=dropout,
-            model_size=dagam_size
-        ).to(device)
+        raise ValueError(
+            "DaGAM training via train_model() is deprecated. "
+            "Use train_dagam_classifier.py instead - DaGAM is a single-image classifier, not a Siamese network!"
+        )
     elif model_type == "convnext":
         logger.info("Creating ConvNeXt model (modern architecture)")
         convnext_size = getattr(settings.model, 'convnext_size', 'signature') if settings else 'signature'

@@ -85,13 +85,26 @@ from .forensic_features import (
     ForensicValidator
 )
 
-from .preprocessing import SignaturePreprocessor
+# =============================================================================
+# Preprocessors (Modular Design)
+# =============================================================================
 
-# Check if DaGAMPreprocessor exists (optional)
-try:
-    from .preprocessing import DaGAMPreprocessor
-except ImportError:
-    DaGAMPreprocessor = None
+# Classification preprocessors (DaGAM, ResNet, etc.)
+from .preprocessing.preprocessing_classification import (
+    ClassificationPreprocessor,
+    DaGAMPreprocessor,
+    ResNetPreprocessor,
+)
+
+# Verification preprocessors (Siamese networks)
+from .preprocessing.preprocessing_verification import (
+    VerificationPreprocessor,
+    SigNetPreprocessor,
+    ConvNeXtPreprocessor,
+)
+
+# Backward compatibility alias
+SignaturePreprocessor = VerificationPreprocessor
 
 from .verification_engine import (
     VerificationEngine,
@@ -199,7 +212,17 @@ __all__ = [
     'ForensicFeatures',
     'ForensicValidator',
 
-    # Preprocessing
+    # Preprocessing - Classification
+    'ClassificationPreprocessor',
+    'DaGAMPreprocessor',
+    'ResNetPreprocessor',
+
+    # Preprocessing - Verification
+    'VerificationPreprocessor',
+    'SigNetPreprocessor',
+    'ConvNeXtPreprocessor',
+
+    # Backward compatibility alias
     'SignaturePreprocessor',
 
     # Verification

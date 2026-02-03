@@ -26,7 +26,8 @@ from loguru import logger
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from inksure.core.preprocessing import SignaturePreprocessor
+from inksure.core.preprocessing_classification import DaGAMPreprocessor
+from inksure.core.preprocessing_verification import VerificationPreprocessor, SigNetPreprocessor
 from inksure.config import Settings
 
 
@@ -43,41 +44,21 @@ class PreprocessingDiagnostics:
 
         # Create preprocessors for different model types
         self.preprocessors = {
-            'siamese': SignaturePreprocessor(
-                model_type='siamese',
+            'siamese': SigNetPreprocessor(
                 target_size=(155, 220),
                 resize=True,
-                binarize=False,  # Siamese preserves intensity
-                contrast_enhance=False,
                 denoise=True,
                 remove_borders=True
             ),
-            'siamese_fcn': SignaturePreprocessor(
-                model_type='siamese',
+            'siamese_fcn': SigNetPreprocessor(
                 target_size=(155, 220),
                 resize=False,  # FCN doesn't resize
-                binarize=False,
-                contrast_enhance=False,
                 denoise=True,
                 remove_borders=True
             ),
-            'dagam_binarized': SignaturePreprocessor(
-                model_type='graph',
+            'dagam': DaGAMPreprocessor(
                 target_size=(224, 224),
-                resize=True,
-                binarize=True,  # DaGAM with binarization
-                contrast_enhance=False,
-                denoise=True,
-                remove_borders=True
-            ),
-            'dagam_grayscale': SignaturePreprocessor(
-                model_type='siamese',  # Use siamese preprocessing (no binarization)
-                target_size=(224, 224),
-                resize=True,
-                binarize=False,  # DaGAM without binarization (recommended)
-                contrast_enhance=False,
-                denoise=True,
-                remove_borders=True
+                # Uses DaGAM defaults: invert=True, use_clahe=True, etc.
             ),
         }
 
@@ -88,7 +69,7 @@ class PreprocessingDiagnostics:
             raise ValueError(f"Could not load image: {image_path}")
         return image
 
-    def process_step_by_step(self, image: np.ndarray, preprocessor: SignaturePreprocessor) -> dict:
+    def process_step_by_step(self, image: np.ndarray, preprocessor) -> dict:
         """
         Process image step by step and record each intermediate result.
 

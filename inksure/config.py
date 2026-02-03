@@ -174,6 +174,12 @@ class TrainingConfig(BaseModel):
     contrastive_margin: float = Field(default=1.0, description="Contrastive loss margin")
     early_stop_patience: int = Field(default=10, description="Early stopping patience")
     use_amp: bool = Field(default=True, description="Use mixed precision training")
+    num_workers: int = Field(default=4, description="Data loader workers")
+    random_seed: int = Field(default=1337, description="Random seed for reproducibility")
+    train_data_path: str = Field(default="data/signatures/train", description="Training data path")
+    val_data_path: str = Field(default="data/signatures/val", description="Validation data path")
+    save_path: str = Field(default="weights/signet_trained.pth", description="Model save path")
+    log_interval: int = Field(default=10, ge=1, description="Log batch progress every N batches")
 
 
 class DaGAMClassifierConfig(BaseModel):

@@ -5,6 +5,10 @@ import base64
 import io
 from PIL import Image
 import numpy as np
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
 
 def create_sample_signature_base64():
     """Create a sample signature image and encode to base64"""
@@ -34,21 +38,17 @@ def test_complete_flow():
     try:
         # Step 1: Import all required modules
         print("\n[1/6] Importing modules...")
-        from models.preprocessing import SignaturePreprocessor
-        from models.siamese_model import SiameseNetwork, load_model
-        from utils.verification_engine import VerificationEngine
-        from utils.audit_logger import AuditLogger
+        from inksure.core.preprocessing_verification import SigNetPreprocessor
+        from inksure.core import SiameseNetwork, load_model
+        from inksure.core import VerificationEngine
+        from inksure.serving.audit_logger import AuditLogger
         print("    ✓ All modules imported successfully")
 
         # Step 2: Initialize preprocessor
         print("\n[2/6] Initializing preprocessor...")
-        preprocessor = SignaturePreprocessor(
-            target_size=(150, 600),
-            grayscale=True,
-            normalize=True,
+        preprocessor = SigNetPreprocessor(
+            target_size=(155, 220),
             denoise=True,
-            binarize=True,
-            contrast_enhance=True
         )
         print("    ✓ Preprocessor initialized")
 

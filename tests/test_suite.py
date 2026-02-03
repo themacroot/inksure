@@ -8,11 +8,14 @@ from pathlib import Path
 import base64
 import io
 from PIL import Image
+import sys
 
-from models.siamese_model import SiameseNetwork, CNNEncoder, ContrastiveLoss
-from models.preprocessing import SignaturePreprocessor
-from utils.verification_engine import VerificationEngine
-from utils.audit_logger import AuditLogger
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from inksure.core import SiameseNetwork, CNNEncoder, ContrastiveLoss
+from inksure.core.preprocessing_verification import SigNetPreprocessor
+from inksure.core import VerificationEngine
+from inksure.serving.audit_logger import AuditLogger
 
 
 class TestSiameseModel:
@@ -99,13 +102,13 @@ class TestPreprocessing:
 
     def test_preprocessor_initialization(self):
         """Test preprocessor initialization"""
-        preprocessor = SignaturePreprocessor()
-        assert preprocessor.target_size == (150, 600)
-        assert preprocessor.grayscale == True
+        preprocessor = SigNetPreprocessor()
+        assert preprocessor.target_size == (155, 220)
+        assert preprocessor.resize == True
 
     def test_image_decoding(self):
         """Test base64 image decoding"""
-        preprocessor = SignaturePreprocessor()
+        preprocessor = SigNetPreprocessor()
         img_base64 = self.create_dummy_image()
 
         img_array = preprocessor.decode_image(img_base64)
@@ -114,17 +117,15 @@ class TestPreprocessing:
 
     def test_preprocessing_pipeline(self):
         """Test complete preprocessing pipeline"""
-        preprocessor = SignaturePreprocessor(
-            target_size=(150, 600),
-            grayscale=True,
-            normalize=True
+        preprocessor = SigNetPreprocessor(
+            target_size=(155, 220),
         )
 
         img_base64 = self.create_dummy_image()
         processed = preprocessor.preprocess(img_base64)
 
         # Check output shape
-        assert processed.shape == (150, 600)
+        assert processed.shape == (155, 220)
 
         # Check normalization
         assert processed.min() >= 0.0
@@ -132,14 +133,14 @@ class TestPreprocessing:
 
     def test_to_tensor(self):
         """Test conversion to PyTorch tensor"""
-        preprocessor = SignaturePreprocessor()
+        preprocessor = SigNetPreprocessor()
         img_base64 = self.create_dummy_image()
 
         tensor = preprocessor.preprocess_to_tensor(img_base64)
 
         # Check tensor properties
         assert isinstance(tensor, torch.Tensor)
-        assert tensor.shape == (1, 1, 150, 600)
+        assert tensor.shape == (1, 1, 155, 220)
         assert tensor.dtype == torch.float32
 
 

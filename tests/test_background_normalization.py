@@ -11,7 +11,7 @@ import cv2
 import sys
 sys.path.insert(0, str(Path(__file__).parent))
 
-from inksure.core.preprocessing import SignaturePreprocessor
+from inksure.core.preprocessing_verification import VerificationPreprocessor
 
 
 def analyze_after_preprocessing():
@@ -19,14 +19,10 @@ def analyze_after_preprocessing():
 
     data_path = Path("data/signatures/train")
 
-    preprocessor = SignaturePreprocessor(
+    preprocessor = VerificationPreprocessor(
         target_size=(155, 220),
         resize=True,
-        grayscale=True,
-        normalize=False,  # Don't normalize to [0,1] for this analysis
         denoise=True,
-        binarize=False,
-        contrast_enhance=False,
         remove_borders=True,
         normalize_background=True  # This is what we're testing
     )
@@ -112,16 +108,12 @@ def analyze_after_preprocessing():
     print("WITHOUT BACKGROUND NORMALIZATION (for comparison):")
     print("-" * 80)
 
-    preprocessor_no_norm = SignaturePreprocessor(
+    preprocessor_no_norm = VerificationPreprocessor(
         target_size=(155, 220),
         resize=True,
-        grayscale=True,
-        normalize=False,
         denoise=True,
-        binarize=False,
-        contrast_enhance=False,
         remove_borders=True,
-        normalize_background=True  # DISABLED
+        normalize_background=False  # DISABLED
     )
 
     genuine_bg_means_raw = []

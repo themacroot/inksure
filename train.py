@@ -62,9 +62,9 @@ def parse_args():
     parser.add_argument(
         "--model-type",
         type=str,
-        choices=["fixed", "fcn", "convnext", "dagam"],
+        choices=["fixed", "fcn", "convnext", "signet_cnn", "signet_fcn"],
         default=None,
-        help="Model type: 'fixed' (requires resize to 155x220), 'fcn' (any input size), 'convnext' (modern CNN), 'dagam' (graph attention transformer, recommended for high-value)"
+        help="Model type: 'fixed'/'signet_cnn' (requires resize to 155x220), 'fcn'/'signet_fcn' (any input size), 'convnext' (modern CNN). For DaGAM classifier, use train_dagam_classifier.py instead."
     )
     parser.add_argument(
         "--embedding-dim",
@@ -135,6 +135,12 @@ def main():
 
     # Override model type if specified
     model_type = args.model_type if args.model_type else settings.model.type
+
+    # Map signet_cnn/signet_fcn to their canonical names
+    if model_type == "signet_cnn":
+        model_type = "fixed"
+    elif model_type == "signet_fcn":
+        model_type = "fcn"
 
     # Organize data if requested
     if args.organize_data:

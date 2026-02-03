@@ -4,15 +4,17 @@ Test to verify all critical imports work correctly
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
 def test_preprocessing_import():
     """Test that preprocessing module imports without errors"""
     try:
-        from models.preprocessing import SignaturePreprocessor
-        print("✓ Successfully imported SignaturePreprocessor")
+        from inksure.core.preprocessing_verification import SigNetPreprocessor
+        print("✓ Successfully imported SigNetPreprocessor")
 
         # Test instantiation
-        preprocessor = SignaturePreprocessor()
-        print("✓ Successfully instantiated SignaturePreprocessor")
+        preprocessor = SigNetPreprocessor()
+        print("✓ Successfully instantiated SigNetPreprocessor")
 
         return True
     except Exception as e:
@@ -22,7 +24,7 @@ def test_preprocessing_import():
 def test_verification_engine_import():
     """Test that verification engine imports without errors"""
     try:
-        from utils.verification_engine import VerificationEngine
+        from inksure.core import VerificationEngine
         print("✓ Successfully imported VerificationEngine")
 
         # Test instantiation
@@ -37,7 +39,7 @@ def test_verification_engine_import():
 def test_model_import():
     """Test that model imports without errors"""
     try:
-        from models.siamese_model import SiameseNetwork
+        from inksure.core import SiameseNetwork
         print("✓ Successfully imported SiameseNetwork")
         return True
     except Exception as e:

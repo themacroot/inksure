@@ -40,6 +40,11 @@ class ContrastiveLoss(nn.Module):
 
     For genuine pairs (label=1): minimize distance
     For forged pairs (label=0): maximize distance up to margin
+
+    The margin is critical:
+    - Too small: forged pairs not pushed far enough
+    - Too large: training becomes unstable
+    - Recommended: 1.0-2.0 for L2-normalized embeddings
     """
     def __init__(self, margin: float = 1.0):
         super().__init__()
@@ -51,6 +56,34 @@ class ContrastiveLoss(nn.Module):
         loss_dissimilar = (1 - label) * torch.pow(
             torch.clamp(self.margin - distance, min=0.0), 2
         )
+        return (loss_similar + loss_dissimilar).mean()
+
+
+class ImprovedContrastiveLoss(nn.Module):
+    """
+    Improved Contrastive Loss with separate margins for similar/dissimilar pairs
+
+    This helps prevent the 50% accuracy trap by:
+    1. Using separate margins for push/pull
+    2. Adding optional hard negative mining
+    3. Providing per-pair loss visibility
+    """
+    def __init__(self, margin: float = 1.0, pull_margin: float = 0.5):
+        super().__init__()
+        self.margin = margin       # Push margin for dissimilar pairs
+        self.pull_margin = pull_margin  # Pull margin for similar pairs (optional)
+
+    def forward(self, distance: torch.Tensor, label: torch.Tensor) -> torch.Tensor:
+        # label: 1 for similar (genuine), 0 for dissimilar (forged)
+
+        # Similar pairs: want distance < pull_margin (typically 0)
+        loss_similar = label * torch.pow(distance, 2)
+
+        # Dissimilar pairs: want distance > margin
+        loss_dissimilar = (1 - label) * torch.pow(
+            torch.clamp(self.margin - distance, min=0.0), 2
+        )
+
         return (loss_similar + loss_dissimilar).mean()
 
 
@@ -112,40 +145,73 @@ class SignaturePairDataset(Dataset):
         logger.info(f"Loaded {total_genuine} genuine, {total_forged} forged from {len(self.persons)} persons")
 
     def _generate_pairs(self):
-        """Generate signature pairs for training"""
+        """Generate signature pairs for training with balanced genuine/forged pairs"""
         self.pairs = []
         person_ids = list(self.persons.keys())
 
-        for _ in range(self.pairs_per_epoch):
+        genuine_pairs = []
+        forged_pairs = []
+
+        # Generate enough pairs to meet quota, but track separately for balance
+        attempts = 0
+        max_attempts = self.pairs_per_epoch * 10  # Prevent infinite loop
+
+        while len(genuine_pairs) < self.pairs_per_epoch // 2 and attempts < max_attempts:
+            attempts += 1
             person_id = random.choice(person_ids)
             person_data = self.persons[person_id]
 
-            # Decide pair type (50% genuine pairs, 50% forged pairs)
-            if random.random() < 0.5 and len(person_data['genuine']) >= 2:
-                # Genuine pair (same person, both genuine)
+            if len(person_data['genuine']) >= 2:
+                # Genuine pair (same person, both genuine signatures)
                 sigs = random.sample(person_data['genuine'], 2)
-                self.pairs.append((sigs[0], sigs[1], 1))  # label=1 for similar
-            elif person_data['genuine'] and person_data['forged']:
+                genuine_pairs.append((sigs[0], sigs[1], 1))  # label=1 for similar
+
+        attempts = 0
+        while len(forged_pairs) < self.pairs_per_epoch // 2 and attempts < max_attempts:
+            attempts += 1
+            person_id = random.choice(person_ids)
+            person_data = self.persons[person_id]
+
+            if person_data['genuine'] and person_data['forged']:
                 # Forged pair (genuine vs forged from same person)
                 genuine_sig = random.choice(person_data['genuine'])
                 forged_sig = random.choice(person_data['forged'])
-                self.pairs.append((genuine_sig, forged_sig, 0))  # label=0 for dissimilar
-            elif len(person_data['genuine']) >= 2:
-                # Fallback to genuine pair
-                sigs = random.sample(person_data['genuine'], 2)
-                self.pairs.append((sigs[0], sigs[1], 1))
+                forged_pairs.append((genuine_sig, forged_sig, 0))  # label=0 for dissimilar
+
+        # Balance the dataset exactly
+        min_pairs = min(len(genuine_pairs), len(forged_pairs))
+        if min_pairs > 0:
+            genuine_pairs = genuine_pairs[:min_pairs]
+            forged_pairs = forged_pairs[:min_pairs]
+
+        self.pairs = genuine_pairs + forged_pairs
 
         if self.is_training:
             random.shuffle(self.pairs)
 
-        logger.info(f"Generated {len(self.pairs)} pairs")
+        genuine_count = sum(1 for p in self.pairs if p[2] == 1)
+        forged_count = sum(1 for p in self.pairs if p[2] == 0)
+
+        logger.info(f"Generated {len(self.pairs)} pairs (Genuine: {genuine_count}, Forged: {forged_count})")
+
+        # Warn if imbalanced
+        if len(self.pairs) > 0:
+            ratio = max(genuine_count, forged_count) / max(1, min(genuine_count, forged_count))
+            if ratio > 1.2:
+                logger.warning(f"⚠️  Class imbalance detected: {ratio:.2f}:1 - This can cause 50% accuracy!")
 
     def preprocess(self, image: np.ndarray) -> np.ndarray:
-        """Proper preprocessing for signature verification"""
+        """Proper preprocessing for signature verification
+
+        Key principles:
+        - Preserve stroke intensity/pressure information (NO hard binarization)
+        - Consistent background (strokes on neutral canvas)
+        - Maintain aspect ratio
+        """
         if len(image.shape) == 3:
             image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
 
-        # Crop to content
+        # Crop to content using Otsu for finding bounds only (not for output)
         _, binary = cv2.threshold(image, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
         coords = cv2.findNonZero(binary)
 
@@ -157,10 +223,11 @@ class SignaturePairDataset(Dataset):
             h = min(image.shape[0] - y, h + 2 * pad)
             image = image[y:y+h, x:x+w]
 
-        # INVERT: strokes become white on black
+        # INVERT: strokes become white (high intensity) on black (low intensity)
+        # This ensures consistent representation
         image = 255 - image
 
-        # CLAHE for contrast enhancement
+        # CLAHE for contrast enhancement - helps preserve stroke pressure variations
         clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
         image = clahe.apply(image)
 
@@ -173,12 +240,12 @@ class SignaturePairDataset(Dataset):
         resized = cv2.resize(image, (nw, nh),
                             interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
 
-        # Center on BLACK canvas
+        # Center on BLACK canvas (consistent with inverted strokes)
         canvas = np.zeros((th, tw), dtype=np.uint8)
         yo, xo = (th - nh) // 2, (tw - nw) // 2
         canvas[yo:yo+nh, xo:xo+nw] = resized
 
-        # Normalize to [-1, 1]
+        # Normalize to [-1, 1] (standard for neural networks)
         image_float = canvas.astype(np.float32) / 255.0
         image_float = (image_float - 0.5) / 0.5
 
@@ -352,12 +419,32 @@ class SignatureClassificationDataset(Dataset):
         return tensor, label
 
 
+def find_optimal_threshold(similarities, labels):
+    """Find optimal threshold for binary classification"""
+    best_threshold = 0.5
+    best_acc = 0.0
+
+    for threshold in np.arange(0.1, 0.9, 0.02):
+        preds = (similarities > threshold).astype(int)
+        acc = (preds == labels).mean()
+        if acc > best_acc:
+            best_acc = acc
+            best_threshold = threshold
+
+    return best_threshold, best_acc
+
+
 def train_siamese_epoch(model, loader, criterion, optimizer, device):
     """Train one epoch using Siamese/contrastive approach"""
     model.train()
     total_loss = 0.0
     correct_similar = correct_dissimilar = 0
     total_similar = total_dissimilar = 0
+
+    # Track distance/similarity distributions for diagnostics
+    all_similarities = []
+    all_distances = []
+    all_labels = []
 
     for batch_idx, (img1, img2, labels) in enumerate(loader):
         img1, img2, labels = img1.to(device), img2.to(device), labels.to(device)
@@ -376,6 +463,11 @@ def train_siamese_epoch(model, loader, criterion, optimizer, device):
         with torch.no_grad():
             similarity = model.calculate_similarity(emb1, emb2)
             preds = (similarity > 0.5).float()
+
+            # Store for diagnostics
+            all_similarities.extend(similarity.cpu().numpy())
+            all_distances.extend(distance.cpu().numpy())
+            all_labels.extend(labels.cpu().numpy())
 
             # Similar pairs (label=1)
             similar_mask = labels == 1
@@ -400,11 +492,41 @@ def train_siamese_epoch(model, loader, criterion, optimizer, device):
     total = total_similar + total_dissimilar
     correct = correct_similar + correct_dissimilar
 
+    # Calculate distance/similarity diagnostics
+    all_similarities = np.array(all_similarities)
+    all_distances = np.array(all_distances)
+    all_labels = np.array(all_labels)
+
+    similar_mask = all_labels == 1
+    dissimilar_mask = all_labels == 0
+
+    # Distance separation analysis
+    similar_dist_mean = all_distances[similar_mask].mean() if similar_mask.sum() > 0 else 0
+    similar_dist_std = all_distances[similar_mask].std() if similar_mask.sum() > 0 else 0
+    dissimilar_dist_mean = all_distances[dissimilar_mask].mean() if dissimilar_mask.sum() > 0 else 0
+    dissimilar_dist_std = all_distances[dissimilar_mask].std() if dissimilar_mask.sum() > 0 else 0
+    distance_separation = abs(dissimilar_dist_mean - similar_dist_mean)
+
+    # Similarity separation analysis
+    similar_sim_mean = all_similarities[similar_mask].mean() if similar_mask.sum() > 0 else 0
+    dissimilar_sim_mean = all_similarities[dissimilar_mask].mean() if dissimilar_mask.sum() > 0 else 0
+
+    # Optimal threshold calculation
+    optimal_threshold, optimal_acc = find_optimal_threshold(all_similarities, all_labels)
+
     return {
         'loss': total_loss / len(loader),
         'accuracy': correct / total if total > 0 else 0,
         'similar_acc': correct_similar / total_similar if total_similar > 0 else 0,
-        'dissimilar_acc': correct_dissimilar / total_dissimilar if total_dissimilar > 0 else 0
+        'dissimilar_acc': correct_dissimilar / total_dissimilar if total_dissimilar > 0 else 0,
+        # Diagnostic metrics
+        'distance_separation': distance_separation,
+        'similar_dist': f"{similar_dist_mean:.4f}±{similar_dist_std:.4f}",
+        'dissimilar_dist': f"{dissimilar_dist_mean:.4f}±{dissimilar_dist_std:.4f}",
+        'similar_sim': similar_sim_mean,
+        'dissimilar_sim': dissimilar_sim_mean,
+        'optimal_threshold': optimal_threshold,
+        'optimal_accuracy': optimal_acc
     }
 
 
@@ -414,6 +536,7 @@ def validate_siamese(model, loader, criterion, device):
     total_loss = 0.0
     all_similarities = []
     all_labels = []
+    all_distances = []
 
     with torch.no_grad():
         for img1, img2, labels in loader:
@@ -426,11 +549,13 @@ def validate_siamese(model, loader, criterion, device):
             similarity = model.calculate_similarity(emb1, emb2)
             all_similarities.extend(similarity.cpu().numpy())
             all_labels.extend(labels.cpu().numpy())
+            all_distances.extend(distance.cpu().numpy())
 
     all_similarities = np.array(all_similarities)
     all_labels = np.array(all_labels)
+    all_distances = np.array(all_distances)
 
-    # Calculate metrics
+    # Calculate metrics with fixed threshold
     preds = (all_similarities > 0.5).astype(int)
     accuracy = (preds == all_labels).mean()
 
@@ -447,6 +572,11 @@ def validate_siamese(model, loader, criterion, device):
 
     separation = abs(similar_sims.mean() - dissimilar_sims.mean()) if len(similar_sims) > 0 and len(dissimilar_sims) > 0 else 0
 
+    # Distance distribution (for diagnostics)
+    similar_dist_mean = all_distances[similar_mask].mean() if similar_mask.sum() > 0 else 0
+    dissimilar_dist_mean = all_distances[dissimilar_mask].mean() if dissimilar_mask.sum() > 0 else 0
+    distance_separation = abs(dissimilar_dist_mean - similar_dist_mean)
+
     # F1 score
     tp = ((preds == 1) & (all_labels == 1)).sum()
     fp = ((preds == 1) & (all_labels == 0)).sum()
@@ -455,6 +585,9 @@ def validate_siamese(model, loader, criterion, device):
     precision = tp / (tp + fp) if (tp + fp) > 0 else 0
     recall = tp / (tp + fn) if (tp + fn) > 0 else 0
     f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0
+
+    # Optimal threshold calculation
+    optimal_threshold, optimal_acc = find_optimal_threshold(all_similarities, all_labels)
 
     return {
         'loss': total_loss / len(loader),
@@ -466,7 +599,10 @@ def validate_siamese(model, loader, criterion, device):
         'dissimilar_acc': dissimilar_acc,
         'separation': separation,
         'similar_sim': similar_sims.mean() if len(similar_sims) > 0 else 0,
-        'dissimilar_sim': dissimilar_sims.mean() if len(dissimilar_sims) > 0 else 0
+        'dissimilar_sim': dissimilar_sims.mean() if len(dissimilar_sims) > 0 else 0,
+        'distance_separation': distance_separation,
+        'optimal_threshold': optimal_threshold,
+        'optimal_accuracy': optimal_acc
     }
 
 
@@ -489,8 +625,8 @@ def main():
                         help='Embedding dimension')
     parser.add_argument('--dropout', type=float, default=0.3,
                         help='Dropout rate')
-    parser.add_argument('--margin', type=float, default=1.0,
-                        help='Contrastive loss margin')
+    parser.add_argument('--margin', type=float, default=1.5,
+                        help='Contrastive loss margin (1.5 recommended for L2-normalized embeddings)')
     parser.add_argument('--pairs-per-epoch', type=int, default=5000,
                         help='Number of pairs per epoch')
     parser.add_argument('--save-path', default='weights/convnext_siamese.pth',
@@ -561,12 +697,21 @@ def main():
         weight_decay=1e-4,
         betas=(0.9, 0.999)
     )
-    scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(
-        optimizer,
-        T_0=20,
-        T_mult=2,
-        eta_min=1e-6
-    )
+
+    # Learning rate scheduler with warmup
+    warmup_epochs = 5
+    def lr_lambda(epoch):
+        if epoch < warmup_epochs:
+            # Linear warmup
+            return (epoch + 1) / warmup_epochs
+        else:
+            # Cosine decay after warmup
+            progress = (epoch - warmup_epochs) / max(1, args.epochs - warmup_epochs)
+            return 0.5 * (1 + np.cos(np.pi * progress))
+
+    scheduler = optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+    logger.info(f"Using warmup scheduler: {warmup_epochs} warmup epochs, then cosine decay")
 
     # Resume from checkpoint
     start_epoch = 1
@@ -604,11 +749,36 @@ def main():
         # Log metrics
         logger.info(f"Train: Loss={train_metrics['loss']:.4f}, Acc={train_metrics['accuracy']:.2%}")
         logger.info(f"       Similar Acc={train_metrics['similar_acc']:.2%}, Dissimilar Acc={train_metrics['dissimilar_acc']:.2%}")
+
+        # Diagnostic logging for 50% accuracy issue
+        logger.info(f"       Distance Separation: {train_metrics['distance_separation']:.4f}")
+        logger.info(f"       Similar Dist: {train_metrics['similar_dist']}, Dissimilar Dist: {train_metrics['dissimilar_dist']}")
+        logger.info(f"       Similar Sim: {train_metrics['similar_sim']:.4f}, Dissimilar Sim: {train_metrics['dissimilar_sim']:.4f}")
+        logger.info(f"       Optimal Threshold: {train_metrics['optimal_threshold']:.3f} -> Optimal Acc: {train_metrics['optimal_accuracy']:.2%}")
+
+        # Warnings for common issues
+        if train_metrics['distance_separation'] < 0.1:
+            logger.warning(f"⚠️  LOW DISTANCE SEPARATION ({train_metrics['distance_separation']:.4f}) - Model may not be learning!")
+            logger.warning(f"    This often indicates preprocessing issues or model collapse.")
+
+        if abs(train_metrics['optimal_threshold'] - 0.5) > 0.15:
+            logger.warning(f"⚠️  Optimal threshold ({train_metrics['optimal_threshold']:.3f}) differs significantly from 0.5")
+            logger.warning(f"    Using optimal threshold would give {train_metrics['optimal_accuracy']:.2%} accuracy")
+
         logger.info(f"Val:   Loss={val_metrics['loss']:.4f}, Acc={val_metrics['accuracy']:.2%}")
         logger.info(f"       F1={val_metrics['f1']:.4f}, Precision={val_metrics['precision']:.4f}, Recall={val_metrics['recall']:.4f}")
         logger.info(f"       Similarity - Similar: {val_metrics['similar_sim']:.4f}, Dissimilar: {val_metrics['dissimilar_sim']:.4f}")
-        logger.info(f"       Separation: {val_metrics['separation']:.4f}")
+
+        logger.info(f"       Separation: {val_metrics['separation']:.4f}, Distance Separation: {val_metrics['distance_separation']:.4f}")
+        logger.info(f"       Optimal Threshold: {val_metrics['optimal_threshold']:.3f} -> Optimal Acc: {val_metrics['optimal_accuracy']:.2%}")
         logger.info(f"       Time: {epoch_time:.1f}s, LR: {scheduler.get_last_lr()[0]:.2e}")
+
+        # Warning for validation issues
+        if val_metrics['separation'] < 0.1:
+            logger.warning(f"⚠️  VALIDATION SEPARATION LOW ({val_metrics['separation']:.4f}) - Model not learning to discriminate!")
+
+        if val_metrics['optimal_accuracy'] > val_metrics['accuracy'] + 0.1:
+            logger.warning(f"⚠️  Using optimal threshold ({val_metrics['optimal_threshold']:.3f}) would give {val_metrics['optimal_accuracy']:.2%} vs {val_metrics['accuracy']:.2%}")
 
         # Check improvement
         improved = val_metrics['f1'] > best_f1 + 0.001 or val_metrics['accuracy'] > best_acc + 0.005

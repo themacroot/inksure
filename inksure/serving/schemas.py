@@ -44,6 +44,8 @@ class VerificationRequest(BaseModel):
         - 'fixed': Original SigNet (resizes to 155x220)
         - 'fcn': Fully Convolutional (no resize, preserves detail) - RECOMMENDED
         - 'convnext': ConvNeXt encoder (modern architecture)
+        - 'signet_cnn': SigNet CNN (explicit naming, same as 'fixed')
+        - 'signet_fcn': SigNet FCN (explicit naming, same as 'fcn')
         
         For single-image classification, use ClassificationRequest instead.
         If not specified, uses server default (fcn)."""

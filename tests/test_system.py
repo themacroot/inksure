@@ -39,13 +39,11 @@ print("    ✓ Model loaded successfully")
 
 # Test 3: Preprocessing
 print("\n[3] Testing Preprocessing...")
-from inksure.core import SignaturePreprocessor
+from inksure.core import SigNetPreprocessor
 import numpy as np
 
-preprocessor = SignaturePreprocessor(
+preprocessor = SigNetPreprocessor(
     target_size=settings.preprocessing.target_size,
-    grayscale=settings.preprocessing.grayscale,
-    normalize=settings.preprocessing.normalize,
 )
 
 # Create a dummy grayscale image
