@@ -30,6 +30,7 @@ import cv2
 sys.path.insert(0, str(Path(__file__).parent))
 
 from inksure.models.classifier import DaGAMTransPaper
+from inksure.core.preprocessing.preprocessing_classification import DaGAMPreprocessor
 
 
 class SignatureDataset(Dataset):
@@ -45,6 +46,7 @@ class SignatureDataset(Dataset):
         self.data_dir = Path(data_dir)
         self.target_size = target_size
         self.augment = augment and is_training
+        self.preprocessor = DaGAMPreprocessor(target_size=target_size)
         self.samples = []
         self._load_samples()
         if is_training:
@@ -65,59 +67,8 @@ class SignatureDataset(Dataset):
         logger.info(f"Loaded {genuine_count} genuine, {forged_count} forged from {len(persons)} persons")
 
     def preprocess(self, image: np.ndarray) -> np.ndarray:
-        """
-        Preprocessing for signature verification.
-
-        Key changes for proper learning:
-        1. INVERT image so strokes are high values (white) on black background
-        2. Apply contrast enhancement to make strokes more visible
-        3. Proper normalization for neural network input
-        """
-        if len(image.shape) == 3:
-            image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-
-        # Crop to content using Otsu threshold
-        _, binary = cv2.threshold(image, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-        coords = cv2.findNonZero(binary)
-
-        if coords is not None and len(coords) > 0:
-            x, y, w, h = cv2.boundingRect(coords)
-            pad = 15
-            x, y = max(0, x - pad), max(0, y - pad)
-            w = min(image.shape[1] - x, w + 2 * pad)
-            h = min(image.shape[0] - y, h + 2 * pad)
-            image = image[y:y+h, x:x+w]
-
-        # CRITICAL: Invert so strokes are white (high values) on black background
-        # This is standard for signature recognition - strokes should be the signal
-        image = 255 - image
-
-        # Apply CLAHE for contrast enhancement (helps with faint strokes)
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        image = clahe.apply(image)
-
-        # Resize maintaining aspect ratio
-        th, tw = self.target_size
-        oh, ow = image.shape
-        scale = min(tw / ow, th / oh) * 0.85
-        nw, nh = max(1, int(ow * scale)), max(1, int(oh * scale))
-
-        resized = cv2.resize(image, (nw, nh),
-                            interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
-
-        # Center on BLACK canvas (since we inverted, background is now black)
-        canvas = np.zeros((th, tw), dtype=np.uint8)
-        yo, xo = (th - nh) // 2, (tw - nw) // 2
-        canvas[yo:yo+nh, xo:xo+nw] = resized
-
-        # Convert to float and normalize to [0, 1]
-        image_float = canvas.astype(np.float32) / 255.0
-
-        # ImageNet-style normalization (mean=0.5, std=0.5 for grayscale)
-        # This centers the data around 0 which helps gradient flow
-        image_float = (image_float - 0.5) / 0.5  # Now in range [-1, 1]
-
-        return image_float
+        """Preprocess with the shared DaGAM classification pipeline."""
+        return self.preprocessor.preprocess(image)
 
     def augment_image(self, image: np.ndarray) -> np.ndarray:
         """Augmentation for normalized images in [-1, 1] range."""
@@ -346,4 +297,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

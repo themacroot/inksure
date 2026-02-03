@@ -31,7 +31,8 @@ import time
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from inksure.core.convnext_encoder import SiameseNetworkConvNeXt
+from inksure.models.siamese import SiameseNetworkConvNeXt
+from inksure.core.preprocessing.preprocessing_verification import ConvNeXtPreprocessor
 
 
 class ContrastiveLoss(nn.Module):
@@ -109,6 +110,12 @@ class SignaturePairDataset(Dataset):
         self.augment = augment and is_training
         self.is_training = is_training
         self.pairs_per_epoch = pairs_per_epoch
+        self.preprocessor = ConvNeXtPreprocessor(
+            target_size=target_size,
+            resize=True,
+            denoise=True,
+            remove_borders=True,
+        )
 
         # Organize by person
         self.persons = {}
@@ -201,55 +208,8 @@ class SignaturePairDataset(Dataset):
                 logger.warning(f"⚠️  Class imbalance detected: {ratio:.2f}:1 - This can cause 50% accuracy!")
 
     def preprocess(self, image: np.ndarray) -> np.ndarray:
-        """Proper preprocessing for signature verification
-
-        Key principles:
-        - Preserve stroke intensity/pressure information (NO hard binarization)
-        - Consistent background (strokes on neutral canvas)
-        - Maintain aspect ratio
-        """
-        if len(image.shape) == 3:
-            image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-
-        # Crop to content using Otsu for finding bounds only (not for output)
-        _, binary = cv2.threshold(image, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-        coords = cv2.findNonZero(binary)
-
-        if coords is not None and len(coords) > 0:
-            x, y, w, h = cv2.boundingRect(coords)
-            pad = 15
-            x, y = max(0, x - pad), max(0, y - pad)
-            w = min(image.shape[1] - x, w + 2 * pad)
-            h = min(image.shape[0] - y, h + 2 * pad)
-            image = image[y:y+h, x:x+w]
-
-        # INVERT: strokes become white (high intensity) on black (low intensity)
-        # This ensures consistent representation
-        image = 255 - image
-
-        # CLAHE for contrast enhancement - helps preserve stroke pressure variations
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        image = clahe.apply(image)
-
-        # Resize maintaining aspect ratio
-        th, tw = self.target_size
-        oh, ow = image.shape
-        scale = min(tw / ow, th / oh) * 0.85
-        nw, nh = max(1, int(ow * scale)), max(1, int(oh * scale))
-
-        resized = cv2.resize(image, (nw, nh),
-                            interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
-
-        # Center on BLACK canvas (consistent with inverted strokes)
-        canvas = np.zeros((th, tw), dtype=np.uint8)
-        yo, xo = (th - nh) // 2, (tw - nw) // 2
-        canvas[yo:yo+nh, xo:xo+nw] = resized
-
-        # Normalize to [-1, 1] (standard for neural networks)
-        image_float = canvas.astype(np.float32) / 255.0
-        image_float = (image_float - 0.5) / 0.5
-
-        return image_float
+        """Preprocess with the shared ConvNeXt verification pipeline."""
+        return self.preprocessor.preprocess(image)
 
     def augment_image(self, image: np.ndarray) -> np.ndarray:
         """Apply data augmentation"""
@@ -262,18 +222,18 @@ class SignaturePairDataset(Dataset):
             h, w = image.shape
             M = cv2.getRotationMatrix2D((w/2, h/2), angle, 1.0)
             image = cv2.warpAffine(image, M, (w, h),
-                                   borderMode=cv2.BORDER_CONSTANT, borderValue=-1.0)
+                                   borderMode=cv2.BORDER_CONSTANT, borderValue=1.0)
 
         # Random contrast/brightness
         if random.random() < 0.4:
             alpha = random.uniform(0.85, 1.15)
             beta = random.uniform(-0.15, 0.15)
-            image = np.clip(alpha * image + beta, -1, 1)
+            image = np.clip(alpha * image + beta, 0, 1)
 
         # Random noise
         if random.random() < 0.2:
             noise = np.random.normal(0, 0.05, image.shape)
-            image = np.clip(image + noise, -1, 1)
+            image = np.clip(image + noise, 0, 1)
 
         return image.astype(np.float32)
 
@@ -324,6 +284,12 @@ class SignatureClassificationDataset(Dataset):
         self.data_dir = Path(data_dir)
         self.target_size = target_size
         self.augment = augment and is_training
+        self.preprocessor = ConvNeXtPreprocessor(
+            target_size=target_size,
+            resize=True,
+            denoise=True,
+            remove_borders=True,
+        )
         self.samples = []
         self._load_samples()
         if is_training:
@@ -344,41 +310,8 @@ class SignatureClassificationDataset(Dataset):
         logger.info(f"Loaded {genuine_count} genuine, {forged_count} forged from {len(persons)} persons")
 
     def preprocess(self, image: np.ndarray) -> np.ndarray:
-        """Same preprocessing as pair dataset"""
-        if len(image.shape) == 3:
-            image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-
-        _, binary = cv2.threshold(image, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-        coords = cv2.findNonZero(binary)
-
-        if coords is not None and len(coords) > 0:
-            x, y, w, h = cv2.boundingRect(coords)
-            pad = 15
-            x, y = max(0, x - pad), max(0, y - pad)
-            w = min(image.shape[1] - x, w + 2 * pad)
-            h = min(image.shape[0] - y, h + 2 * pad)
-            image = image[y:y+h, x:x+w]
-
-        image = 255 - image
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        image = clahe.apply(image)
-
-        th, tw = self.target_size
-        oh, ow = image.shape
-        scale = min(tw / ow, th / oh) * 0.85
-        nw, nh = max(1, int(ow * scale)), max(1, int(oh * scale))
-
-        resized = cv2.resize(image, (nw, nh),
-                            interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
-
-        canvas = np.zeros((th, tw), dtype=np.uint8)
-        yo, xo = (th - nh) // 2, (tw - nw) // 2
-        canvas[yo:yo+nh, xo:xo+nw] = resized
-
-        image_float = canvas.astype(np.float32) / 255.0
-        image_float = (image_float - 0.5) / 0.5
-
-        return image_float
+        """Reuse ConvNeXt verification preprocessing for classification inputs."""
+        return self.preprocessor.preprocess(image)
 
     def augment_image(self, image: np.ndarray) -> np.ndarray:
         if not self.augment:
@@ -389,16 +322,16 @@ class SignatureClassificationDataset(Dataset):
             h, w = image.shape
             M = cv2.getRotationMatrix2D((w/2, h/2), angle, 1.0)
             image = cv2.warpAffine(image, M, (w, h),
-                                   borderMode=cv2.BORDER_CONSTANT, borderValue=-1.0)
+                                   borderMode=cv2.BORDER_CONSTANT, borderValue=1.0)
 
         if random.random() < 0.4:
             alpha = random.uniform(0.85, 1.15)
             beta = random.uniform(-0.15, 0.15)
-            image = np.clip(alpha * image + beta, -1, 1)
+            image = np.clip(alpha * image + beta, 0, 1)
 
         if random.random() < 0.2:
             noise = np.random.normal(0, 0.05, image.shape)
-            image = np.clip(image + noise, -1, 1)
+            image = np.clip(image + noise, 0, 1)
 
         return image.astype(np.float32)
 
@@ -820,4 +753,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

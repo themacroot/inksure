@@ -43,6 +43,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 # Import from new modular structure - use the working DaGAMTransPaper model
 from inksure.models.classifier import DaGAMTransPaper
 from inksure.config import Settings
+from inksure.core.preprocessing.preprocessing_classification import DaGAMPreprocessor
 
 
 class SignatureClassificationDataset(Dataset):
@@ -72,6 +73,7 @@ class SignatureClassificationDataset(Dataset):
         self.target_size = target_size
         self.augment = augment and is_training
         self.is_training = is_training
+        self.preprocessor = DaGAMPreprocessor(target_size=target_size)
         self.samples = []
         self._load_samples()
 
@@ -100,57 +102,8 @@ class SignatureClassificationDataset(Dataset):
         return len(self.samples)
 
     def preprocess(self, image: np.ndarray) -> np.ndarray:
-        """
-        Preprocessing for DaGAM-Trans - matches train_dagam_paper.py exactly.
-
-        Key steps:
-        1. Crop to content
-        2. INVERT (strokes white on black)
-        3. CLAHE contrast enhancement
-        4. Resize with black canvas
-        5. Normalize to [-1, 1]
-        """
-        if len(image.shape) == 3:
-            image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-
-        # Crop to content using Otsu threshold
-        _, binary = cv2.threshold(image, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-        coords = cv2.findNonZero(binary)
-
-        if coords is not None and len(coords) > 0:
-            x, y, w, h = cv2.boundingRect(coords)
-            pad = 15
-            x, y = max(0, x - pad), max(0, y - pad)
-            w = min(image.shape[1] - x, w + 2 * pad)
-            h = min(image.shape[0] - y, h + 2 * pad)
-            image = image[y:y+h, x:x+w]
-
-        # CRITICAL: Invert so strokes are white (high values) on black background
-        image = 255 - image
-
-        # Apply CLAHE for contrast enhancement
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        image = clahe.apply(image)
-
-        # Resize maintaining aspect ratio
-        th, tw = self.target_size
-        oh, ow = image.shape
-        scale = min(tw / ow, th / oh) * 0.85
-        nw, nh = max(1, int(ow * scale)), max(1, int(oh * scale))
-
-        resized = cv2.resize(image, (nw, nh),
-                            interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
-
-        # Center on BLACK canvas (since we inverted, background is now black)
-        canvas = np.zeros((th, tw), dtype=np.uint8)
-        yo, xo = (th - nh) // 2, (tw - nw) // 2
-        canvas[yo:yo+nh, xo:xo+nw] = resized
-
-        # Normalize to [-1, 1] range
-        image_float = canvas.astype(np.float32) / 255.0
-        image_float = (image_float - 0.5) / 0.5  # Range [-1, 1]
-
-        return image_float
+        """Preprocess with the shared DaGAM classification pipeline."""
+        return self.preprocessor.preprocess(image)
 
     def _apply_augmentation(self, img: np.ndarray) -> np.ndarray:
         """Augmentation for images in [-1, 1] range."""
@@ -826,4 +779,3 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
-
