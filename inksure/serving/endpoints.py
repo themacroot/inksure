@@ -266,13 +266,11 @@ def initialize_services(settings: Settings):
     logger.info(f"✓ Fixed preprocessor (SigNet): resize=True, target_size={settings.preprocessing.target_size}")
 
     # FCN model preprocessor - no resize to preserve original size
-    _preprocessors["fcn"] = ConvNeXtPreprocessor(
-        target_size=settings.preprocessing.target_size,
-        resize=False,  # FCN can handle any size
+    _preprocessors["fcn"] = SigNetFCNPreprocessor(
         denoise=settings.preprocessing.denoise,
         remove_borders=settings.preprocessing.remove_borders,
     )
-    logger.info(f"✓ FCN preprocessor: resize=False (preserves original size)")
+    logger.info("✓ FCN preprocessor: resize=False (preserves original size)")
 
     # ConvNeXt model preprocessor - no resize
     _preprocessors["convnext"] = ConvNeXtPreprocessor(
@@ -384,7 +382,7 @@ def get_model(model_type: Optional[str] = None) -> Union[SiameseNetwork, Siamese
         available = list(_models.keys())
         # Provide helpful error message
         valid_types = ['fixed', 'fcn', 'convnext', 'signet_cnn', 'signet_fcn']
-        classifier_types = ['dagam_classifier']
+        classifier_types = ['dagam', 'simple']
 
         error_detail = f"Model type '{model_type}' not available. "
         error_detail += f"Currently loaded Siamese models: {available}. "
@@ -394,7 +392,7 @@ def get_model(model_type: Optional[str] = None) -> Union[SiameseNetwork, Siamese
         if model_type == 'siamese':
             error_detail += "Note: 'siamese' is not a valid model_type. Use 'fixed', 'fcn', 'convnext', 'signet_cnn', or 'signet_fcn' instead."
         elif model_type == 'dagam':
-            error_detail += "Note: 'dagam' has been removed. Use 'dagam_classifier' instead."
+            error_detail += "Note: 'dagam' is a classifier type. Use /api/v1/classify-signature with classifier_type='dagam'."
 
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -467,7 +465,7 @@ async def health_check():
     """
     available = list(_models.keys())
     for clf_name in _classifiers.keys():
-        available.append(f"{clf_name}_classifier")
+        available.append(clf_name)
 
     return HealthResponse(
         status="healthy" if len(_models) > 0 or len(_classifiers) > 0 else "unhealthy",
@@ -1139,5 +1137,4 @@ async def verify_with_classifier(request: VerificationRequest, http_request: Req
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Classifier verification failed: {str(e)}"
         )
-
 
